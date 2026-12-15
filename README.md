@@ -124,11 +124,11 @@ it in a preconfigured replica set.
 
 A foreign member is a member whose host is a stable network ID in a namespace other than `KUBE_NAMESPACE`. Only that
 form names a namespace, so a pod IP, a short name or a DNS name outside the cluster is never a foreign member. The
-sidecar never sees the pod behind a foreign member. A site restored from another site's MongoDB data starts with the
+sidecar cannot see or manage the pod behind a foreign member. A site restored from another site's MongoDB data starts with the
 source site's replica set config, which names only the source site's pods, and mongod reports it as invalid
 (`InvalidReplicaSetConfig`) because it cannot find itself in it. On an invalid config the sidecar removes every foreign
-member in the same forced reconfig that adds the running pods. When every member is a foreign member there is nothing
-that could elect a primary by itself, so the sidecar does this on its first work cycle instead of waiting
+member in the same forced reconfig that adds the running pods. When every member is a foreign member, none of them is a
+pod the sidecar manages and waiting cannot produce a primary that adds this pod, so the sidecar does this on its first work cycle instead of waiting
 `MONGODB_FORCE_RECONFIG_GRACE_SECONDS` first. A replica set that spans namespaces on purpose therefore loses its members
 in other namespaces whenever its config turns invalid on a pod the sidecar runs in. While the config is valid, a foreign
 member is removed like any other unhealthy member, after `MONGODB_UNHEALTHY_SECONDS` or `MONGODB_STARTUP_GRACE_SECONDS`.

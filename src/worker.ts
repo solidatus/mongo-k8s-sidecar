@@ -217,19 +217,19 @@ const invalidReplicaSet = async (db: Db, pods: V1Pod[], gate: ForceGate = forceR
   // name we don't recognise, or a pod that is restarting, and the remove loop reaps the dead ones
   // once status answers again, with the grace periods that tell those cases apart.
   //
-  // A foreign member is the exception. It names a pod in another namespace, which this sidecar never
-  // sees, so nothing here could ever bring it back - and it still counts as a voting member. That is
-  // what a site restored from another site's data holds: the source site's config. Left in, it keeps
-  // the set from electing a primary, and as a member that has never heartbeat it only goes once the
-  // startup grace runs out, minutes with no working mongod. So it goes in this same reconfig.
+  // A foreign member is the exception. It names a pod in another namespace, which this sidecar cannot
+  // see or manage, yet it still counts as a voting member. That is what a site restored from another
+  // site's data holds: the source site's config. Left in, it is a voter that belongs to another site,
+  // so the set gets no primary, and the remove loop takes it out only once the startup grace has run
+  // out, if at all - minutes with no working mongod. So it goes in this same reconfig.
   const addrForeign = members.map((m) => m.name).filter(isForeignMember);
 
   // Error 93 is not a state that clears on its own, but a second sidecar racing this write turns one
   // forced reconfig into a lost update - so the same fence applies here. Checked after the work above,
   // which reconfigures nothing, so a loop with nothing to do doesn't consume the grace.
   //
-  // When every member is foreign, there is no set that could elect a primary of its own, so the wait
-  // for one is skipped. That wait is also what gives the pod lists time to agree, so two sidecars
+  // When every member is foreign, none of them is a pod this sidecar manages, and no primary that
+  // would add this pod can come out of waiting, so the wait is skipped. That wait is also what gives the pod lists time to agree, so two sidecars
   // can now both win the election and force at once, and one of the two updates is lost. Whatever it
   // added is still a running pod though: the config that wins elects a primary, and that primary's
   // sidecar adds back any running pod it lacks on its next loop. The second clock still holds, so
@@ -243,7 +243,7 @@ const invalidReplicaSet = async (db: Db, pods: V1Pod[], gate: ForceGate = forceR
 
   if (addrForeign.length > 0) {
     log.info(
-      `Removing replica set members in a namespace other than ${config.kube.namespace}, which can never heartbeat from here`,
+      `Removing replica set members in a namespace other than ${config.kube.namespace}, which this sidecar cannot see or manage`,
       { members: addrForeign },
     );
   }
@@ -412,7 +412,7 @@ const clearForceGate = (gate: ForceGate): void => {
   delete gate.lastForcedAt;
 };
 
-// canElectOnItsOwn false skips the first clock, for a set with no member that could ever elect.
+// canElectOnItsOwn false skips the first clock, for a config with no member this sidecar manages.
 const forceReconfigAllowed = (gate: ForceGate, now: number, canElectOnItsOwn: boolean = true): boolean => {
   const graceMs = config.mongo.forceReconfigGraceSeconds * 1000;
 

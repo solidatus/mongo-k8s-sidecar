@@ -633,7 +633,7 @@ describe("workloop on an invalid replica set config", () => {
   });
 
   // A site cloned from another site's data holds the source site's config: every member is a pod in
-  // the source namespace. None of them can ever heartbeat from here, so there is no primary to wait for
+  // the source namespace. None of them is a pod this sidecar manages, so there is no primary to wait for
   // and keeping them leaves the set without one until the startup grace reaps them.
   describe("holding members in another namespace", () => {
     const foreign = fqdn("db-0", SERVICE, "src-ns");
