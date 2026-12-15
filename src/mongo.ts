@@ -155,6 +155,9 @@ const getReplSetName = async (db: Db): Promise<string> => {
 const isInvalidReplSetConfig = (err: unknown): err is MongoServerError =>
   err instanceof MongoServerError && err.code === 93;
 
+const writablePrimaryPolls = 20;
+const writablePrimaryPollIntervalMs = 500;
+
 // Right after replSetInitiate, mongod reports itself PRIMARY while it is still finishing its step-up,
 // and it rejects a reconfig until it is a writable primary. The next work cycle sees this pod as
 // primary and reconfigs to add the other members, so without this wait that reconfig fails and the
@@ -162,9 +165,6 @@ const isInvalidReplSetConfig = (err: unknown): err is MongoServerError =>
 //
 // Not becoming writable in time, or hello itself failing, only warns: the set exists by now, so
 // throwing would only add an error line, and the next cycle carries on from whatever state mongod is in.
-const writablePrimaryPolls = 20;
-const writablePrimaryPollIntervalMs = 500;
-
 const waitForWritablePrimary = async (db: Db, pollTimes: number, sleepInterval: number): Promise<void> => {
   for (let poll = 1; poll <= pollTimes; poll++) {
     let hello: { isWritablePrimary?: boolean };
