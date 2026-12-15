@@ -3,6 +3,13 @@
 Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Versioning: [SemVer](https://semver.org/spec/v2.0.0.html).
 Releases before 0.18.0: see git history.
 
+## [0.18.2]
+
+### Fixed
+
+- On a fresh install, the replica set was first created with the mongod's own host name as its only member and renamed to the stable network name a moment later. An app that connected in between could keep the old name and fail to reach the database until it was restarted. The set is now created under the stable network name from the start.
+  - If mongod does not accept the stable network name as its own host, the sidecar now logs an error with mongod's reason and tries again on the next cycle, instead of creating the set under the mongod's own host name.
+
 ## [0.18.1]
 
 ### Changed
