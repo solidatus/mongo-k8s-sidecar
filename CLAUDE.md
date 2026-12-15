@@ -7,8 +7,8 @@ replica set members and renames them to the stable network ID, and how the unit 
 
 ## Best practices
 
-See @BEST_PRACTICES.md for standards that apply to all work, writing and reviewing code alike (changelog, docs,
-production data, branches, versions, tests, Docker image, edge cases, readability, hygiene).
+See @BEST_PRACTICES.md for standards that apply to all work, writing and reviewing code alike (release notes, docs,
+production data, branches, versioning, tests, Docker image, edge cases, readability, hygiene).
 
 ## Architecture
 

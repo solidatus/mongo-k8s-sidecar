@@ -24,8 +24,9 @@ When a decision passes the three ADR tests in the `domain-modeling` skill (hard 
 context, result of a real trade-off), write it as `.claude/agent-docs/adr/0001-<slug>.md` in the same change. Start
 `GLOSSARY.md` the same way, the first time a change needs a term defined that `README.md` does not cover.
 
-`BEST_PRACTICES.md` (changelog, docs, production data, branches, versioning, tests) is loaded via `CLAUDE.md`. Treat
-it as binding alongside any ADR; an ADR that contradicts it is a conflict to surface, not a silent override.
+`BEST_PRACTICES.md` (release notes, docs, production data, branches, versioning, tests, Docker image, edge cases,
+readability, hygiene) is loaded via `CLAUDE.md`. Treat it as binding alongside any ADR; an ADR that contradicts it is a
+conflict to surface, not a silent override.
 
 ## File structure
 

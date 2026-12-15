@@ -64,7 +64,7 @@ from a production cluster.
   leaves the version as it is.
 - Follow SemVer. A PR that adds a setting or changes behaviour in a way deployers notice bumps the minor version in
   `package.json` and `package-lock.json` itself, as the 0.18.0 change did. Bump at most once per release: if the
-  version on `master` was already bumped past the last release, leave it.
+  version on `master` already carries a minor or major bump that is not released yet, leave it.
 - Announce a breaking change plainly and loudly in the changelog:
   - What breaks, so deployers can judge if they are affected.
   - How it breaks, e.g. the sidecar logs "Some message" and stops adding members.
@@ -90,8 +90,8 @@ from a production cluster.
 - `Dockerfile` follows the Solidatus
   [Dockerfile best practices](https://www.notion.so/solidatus/Dockerfile-Best-Practises-197d1b030a5b80b18a09ef23b5348a7c):
   a build stage, then a runtime stage that runs as user `3737` and has no `npm`.
-- Keep the Node major version the same in `package.json` (`engines`), `.nvmrc` and both `FROM` lines of
-  `Dockerfile`.
+- Keep the Node major version the same in `package.json` (`engines`), `.nvmrc`, both `FROM` lines of
+  `Dockerfile` and the `FROM` line of `Dockerfile.itest`.
 
 ## Edge cases
 
