@@ -213,7 +213,7 @@ const initReplSet = async (db: Db, host: string): Promise<void> => {
   } catch (err) {
     if (isInvalidReplSetConfig(err)) {
       log.warn(
-        `replSetInitiate with member ${host} failed: ${err.message}. The next work cycle tries again; check that KUBE_MONGO_SERVICE_NAME names the headless service of the mongo pods`,
+        `replSetInitiate with member ${host} failed: ${err.message}. The next work cycle tries again; check that KUBE_MONGO_SERVICE_NAME names the headless service of the mongo pods and KUBE_CLUSTER_DOMAIN the cluster's DNS domain`,
       );
       return;
     } else {
