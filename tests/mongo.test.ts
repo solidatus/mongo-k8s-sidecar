@@ -3,7 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { config } from "../src/config.js";
 import { log } from "../src/log.js";
-import { initReplSet, renameReplSetMember } from "../src/mongo.js";
+import { addNewReplSetMembers, initReplSet, renameReplSetMember } from "../src/mongo.js";
 import { ReplSetConfig } from "../src/types.js";
 import { sleep } from "../src/utils.js";
 
@@ -340,5 +340,35 @@ describe("initReplSet", () => {
 
       expect(helloCalls(command)).toHaveLength(0);
     });
+  });
+});
+
+describe("addNewReplSetMembers", () => {
+  const foreign = `db-0.db.src-ns.svc.cluster.local:${PORT}`;
+  const ours = `db-0.db.test-ns.svc.cluster.local:${PORT}`;
+  const peer = `db-1.db.test-ns.svc.cluster.local:${PORT}`;
+
+  it("removes and adds in a single forced reconfig, one version up", async () => {
+    const { command, db } = fakeDb(rsConfig([foreign], 4));
+
+    await addNewReplSetMembers(db, [ours], [foreign], true);
+
+    expect(command).toHaveBeenCalledTimes(2);
+    expect(reconfigArg(command)).toMatchObject({
+      force: true,
+      replSetReconfig: { members: [{ host: ours }], version: 5 },
+    });
+  });
+
+  it("gives every member of the new config its own _id once the removed ones are gone", async () => {
+    // The removed members' _ids are free again by the time the new ones are numbered, so a duplicate
+    // here would be a config mongod rejects outright
+    const { command, db } = fakeDb(rsConfig([foreign, peer]));
+
+    await addNewReplSetMembers(db, [ours, `db-2.db.test-ns.svc.cluster.local:${PORT}`], [foreign], true);
+
+    const members = (reconfigArg(command) as { replSetReconfig: ReplSetConfig }).replSetReconfig.members;
+    expect(members.map((m) => m.host)).toEqual([peer, ours, `db-2.db.test-ns.svc.cluster.local:${PORT}`]);
+    expect(new Set(members.map((m) => m._id)).size).toBe(members.length);
   });
 });

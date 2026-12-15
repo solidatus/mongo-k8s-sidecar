@@ -631,6 +631,63 @@ describe("workloop on an invalid replica set config", () => {
     expect(replSetGetConfig).not.toHaveBeenCalled();
     expect(addNewReplSetMembers).not.toHaveBeenCalled();
   });
+
+  // A site cloned from another site's data holds the source site's config: every member is a pod in
+  // the source namespace. None of them can ever heartbeat from here, so there is no primary to wait for
+  // and keeping them leaves the set without one until the startup grace reaps them.
+  describe("holding members in another namespace", () => {
+    const foreign = fqdn("db-0", SERVICE, "src-ns");
+
+    const oneLoop = async (pods: V1Pod[], config: ReplSetConfig) => {
+      vi.mocked(getMongoPods).mockResolvedValue(pods);
+      vi.mocked(replSetGetConfig).mockResolvedValue(config);
+
+      await workloop();
+
+      expect(consoleError).not.toHaveBeenCalled();
+    };
+
+    it("drops them and adds this pod on the first loop when every member is in another namespace", async () => {
+      await oneLoop([self], rsConfig(configMember(foreign)));
+
+      expect(addNewReplSetMembers).toHaveBeenCalledTimes(1);
+      expect(addNewReplSetMembers).toHaveBeenCalledWith(db, [fqdn("db-0")], [foreign], true);
+    });
+
+    it("does not force again on the next loop, before the first force has had time to land", async () => {
+      await oneLoop([self], rsConfig(configMember(foreign)));
+      await oneLoop([self], rsConfig(configMember(foreign)));
+
+      expect(addNewReplSetMembers).toHaveBeenCalledTimes(1);
+    });
+
+    it("drops them alongside a member of this namespace, but only after the force grace", async () => {
+      // A member of our own namespace could still be part of a set that elects on its own, so the
+      // fence stays - only the foreign member is no reason to wait
+      await runLoop([self, other], rsConfig(configMember(foreign), configMember(fqdn("db-1"), 1)));
+
+      expect(addNewReplSetMembers).toHaveBeenCalledWith(db, [fqdn("db-0")], [foreign], true);
+    });
+
+    it.each([
+      ["a pod IP", `10.0.0.9:${PORT}`],
+      ["a bare pod name", `db-9:${PORT}`],
+      ["a namespace-scoped short name", `db-9.db:${PORT}`],
+      ["a pod behind another service in this namespace", fqdn("db-9", "other-svc")],
+      ["a DNS name outside the cluster", `mongo.example.com:${PORT}`],
+      ["a DNS name outside the cluster with as many labels as a stable network ID", `mongo.db.example.com:${PORT}`],
+    ])("keeps %s and the force grace, as it names no other namespace", async (_, host) => {
+      await runLoop([self], rsConfig(configMember(host)));
+
+      expect(addNewReplSetMembers).toHaveBeenCalledWith(db, [fqdn("db-0")], [], true);
+    });
+
+    it("keeps the force grace for a config with no members at all, which names no other namespace", async () => {
+      await runLoop([self], rsConfig());
+
+      expect(addNewReplSetMembers).toHaveBeenCalledWith(db, [fqdn("db-0")], [], true);
+    });
+  });
 });
 
 // The bootstrap path is the one place an address is taken from the pod list rather than from the

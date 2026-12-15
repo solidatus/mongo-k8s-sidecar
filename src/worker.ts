@@ -198,9 +198,6 @@ const invalidReplicaSet = async (db: Db, pods: V1Pod[], gate: ForceGate = forceR
   const rsConfig = await replSetGetConfig(db);
   const members = rsConfig.members.map((m) => ({ name: m.host }));
 
-  // Nothing to remove: the addresses we can't tie to a running pod are exactly the ones the remove
-  // loop reaps once status answers again, and a reconfig does one thing at a time.
-  //
   // Error 93 also covers "this config does not contain us", and then the member list is non-empty
   // but has no entry for this pod - so unlike the status path we can't take our own membership for
   // granted and skip ourselves, or the pod driving the reinit is the one member it never adds.
@@ -216,16 +213,43 @@ const invalidReplicaSet = async (db: Db, pods: V1Pod[], gate: ForceGate = forceR
     return;
   }
 
+  // Members we can't tie to a running pod are mostly left alone: one may be this very pod under a
+  // name we don't recognise, or a pod that is restarting, and the remove loop reaps the dead ones
+  // once status answers again, with the grace periods that tell those cases apart.
+  //
+  // A foreign member is the exception. It names a pod in another namespace, which this sidecar never
+  // sees, so nothing here could ever bring it back - and it still counts as a voting member. That is
+  // what a site restored from another site's data holds: the source site's config. Left in, it keeps
+  // the set from electing a primary, and as a member that has never heartbeat it only goes once the
+  // startup grace runs out, minutes with no working mongod. So it goes in this same reconfig.
+  const addrForeign = members.map((m) => m.name).filter(isForeignMember);
+
   // Error 93 is not a state that clears on its own, but a second sidecar racing this write turns one
   // forced reconfig into a lost update - so the same fence applies here. Checked after the work above,
   // which reconfigures nothing, so a loop with nothing to do doesn't consume the grace.
+  //
+  // When every member is foreign, there is no set that could elect a primary of its own, so the wait
+  // for one is skipped. That wait is also what gives the pod lists time to agree, so two sidecars
+  // can now both win the election and force at once, and one of the two updates is lost. Whatever it
+  // added is still a running pod though: the config that wins elects a primary, and that primary's
+  // sidecar adds back any running pod it lacks on its next loop. The second clock still holds, so
+  // this pod doesn't force again before its first one has landed. An empty member list is not
+  // treated as all foreign: it names no other namespace, so it keeps the wait.
   const now = new Date().getTime();
-  if (!forceReconfigAllowed(gate, now)) {
+  const canElectOnItsOwn = members.length === 0 || addrForeign.length < members.length;
+  if (!forceReconfigAllowed(gate, now, canElectOnItsOwn)) {
     return;
   }
 
+  if (addrForeign.length > 0) {
+    log.info(
+      `Removing replica set members in a namespace other than ${config.kube.namespace}, which can never heartbeat from here`,
+      { members: addrForeign },
+    );
+  }
+
   markForced(gate, now);
-  await addNewReplSetMembers(db, addrToAdd, [], true);
+  await addNewReplSetMembers(db, addrToAdd, addrForeign, true);
 };
 
 // Sorts a copy: callers read this pod's own membership and the seed address out of the list they
@@ -272,6 +296,18 @@ const isSameMemberAsPod = (memberName: string, pod: V1Pod): boolean => {
   }
 
   return labels.length < 3 || labels[2] === config.kube.namespace;
+};
+
+// A member whose host is a stable network ID (pod.service.namespace.svc...) in a namespace other
+// than ours. Only that shape names a namespace at all: a pod IP, a bare pod name, the
+// namespace-scoped short name and a DNS name outside the cluster carry none, and could still be one
+// of our own pods, so none of them count.
+const isForeignMember = (memberName: string): boolean => {
+  const portSeparator = memberName.lastIndexOf(":");
+  const host = portSeparator === -1 ? memberName : memberName.slice(0, portSeparator);
+  const labels = host.split(".");
+
+  return labels.length >= 4 && labels[3] === "svc" && labels[2] !== config.kube.namespace;
 };
 
 // Find one member whose host isn't the FQDN of the pod behind it. Two ways to tie a member to a
@@ -376,13 +412,14 @@ const clearForceGate = (gate: ForceGate): void => {
   delete gate.lastForcedAt;
 };
 
-const forceReconfigAllowed = (gate: ForceGate, now: number): boolean => {
+// canElectOnItsOwn false skips the first clock, for a set with no member that could ever elect.
+const forceReconfigAllowed = (gate: ForceGate, now: number, canElectOnItsOwn: boolean = true): boolean => {
   const graceMs = config.mongo.forceReconfigGraceSeconds * 1000;
 
   gate.forceNeededSince ??= now;
 
   const neededForSeconds = Math.round((now - gate.forceNeededSince) / 1000);
-  if (now - gate.forceNeededSince < graceMs) {
+  if (canElectOnItsOwn && now - gate.forceNeededSince < graceMs) {
     log.info("Withholding forced reconfig, giving the set time to elect a primary of its own", {
       neededForSeconds,
       waitingForSeconds: config.mongo.forceReconfigGraceSeconds,
