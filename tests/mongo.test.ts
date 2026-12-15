@@ -2,11 +2,13 @@ import { MongoServerError } from "mongodb";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { config } from "../src/config.js";
+import { log } from "../src/log.js";
 import { initReplSet, renameReplSetMember } from "../src/mongo.js";
 import { ReplSetConfig } from "../src/types.js";
 import { sleep } from "../src/utils.js";
 
 import type { Db } from "mongodb";
+import type { MockInstance } from "vitest";
 
 // The init retry waits between attempts; the tests only care how often, not how long
 vi.mock("../src/utils.js", async (importOriginal) => ({
@@ -141,8 +143,13 @@ describe("initReplSet", () => {
     );
 
   // getCmdLineOpts answers with the replication options mongod was started with. replSetInitiate
-  // answers from the queue in order, then succeeds once the queue is empty.
-  const fakeInitDb = (replication: Record<string, unknown> | undefined, initiateErrors: Error[] = []) => {
+  // answers from its queue in order, then succeeds once the queue is empty. hello does the same with
+  // isWritablePrimary, or throws the queued error, and says writable once its queue is empty.
+  const fakeInitDb = (
+    replication: Record<string, unknown> | undefined,
+    initiateErrors: Error[] = [],
+    helloAnswers: (boolean | Error)[] = [],
+  ) => {
     const command = vi.fn((cmd: Record<string, unknown>) => {
       if ("getCmdLineOpts" in cmd) {
         return Promise.resolve({ parsed: replication === undefined ? {} : { replication } });
@@ -150,6 +157,10 @@ describe("initReplSet", () => {
       if ("replSetInitiate" in cmd) {
         const err = initiateErrors.shift();
         return err === undefined ? Promise.resolve({ ok: 1 }) : Promise.reject(err);
+      }
+      if ("hello" in cmd) {
+        const answer = helloAnswers.shift() ?? true;
+        return answer instanceof Error ? Promise.reject(answer) : Promise.resolve({ isWritablePrimary: answer });
       }
       return Promise.reject(new Error(`unexpected command ${JSON.stringify(cmd)}`));
     });
@@ -160,8 +171,18 @@ describe("initReplSet", () => {
   const initiateCalls = (command: ReturnType<typeof fakeInitDb>["command"]) =>
     command.mock.calls.map((call) => call[0]).filter((cmd) => "replSetInitiate" in cmd);
 
+  const helloCalls = (command: ReturnType<typeof fakeInitDb>["command"]) =>
+    command.mock.calls.map((call) => call[0]).filter((cmd) => "hello" in cmd);
+
+  let warn: MockInstance<typeof log.warn>;
+
   beforeEach(() => {
     vi.mocked(sleep).mockClear();
+    warn = vi.spyOn(log, "warn");
+  });
+
+  afterEach(() => {
+    warn.mockRestore();
   });
 
   it("initiates once with the given host as the only member, and reconfigs nothing after", async () => {
@@ -270,5 +291,61 @@ describe("initReplSet", () => {
     await expect(initReplSet(db, host)).rejects.toBe(alreadyInitialized);
     expect(initiateCalls(command)).toHaveLength(1);
     expect(sleep).not.toHaveBeenCalled();
+  });
+
+  describe("after the initiate succeeds", () => {
+    // The next work cycle sees this pod as primary and reconfigs to add the other members. mongod
+    // rejects that reconfig until the new primary is writable, so init waits for it.
+    it("returns without sleeping when mongod is a writable primary at once", async () => {
+      const { command, db } = fakeInitDb({ replSet: "rs0" });
+
+      await initReplSet(db, host);
+
+      expect(helloCalls(command)).toHaveLength(1);
+      expect(sleep).not.toHaveBeenCalled();
+    });
+
+    it("polls hello until mongod is a writable primary", async () => {
+      const { command, db } = fakeInitDb({ replSet: "rs0" }, [], [false, false, true]);
+
+      await initReplSet(db, host);
+
+      expect(helloCalls(command)).toHaveLength(3);
+      expect(sleep).toHaveBeenCalledTimes(2);
+      expect(warn).not.toHaveBeenCalled();
+    });
+
+    it("warns and returns after 20 polls when mongod never becomes writable", async () => {
+      const { command, db } = fakeInitDb(
+        { replSet: "rs0" },
+        [],
+        Array.from({ length: 25 }, () => false),
+      );
+
+      await expect(initReplSet(db, host)).resolves.toBeUndefined();
+
+      expect(helloCalls(command)).toHaveLength(20);
+      expect(warn).toHaveBeenCalledTimes(1);
+      expect(warn).toHaveBeenCalledWith(expect.stringMatching(/not yet a writable primary/));
+    });
+
+    it("warns and stops waiting when hello itself fails", async () => {
+      const helloError = new Error("connection reset");
+      const { command, db } = fakeInitDb({ replSet: "rs0" }, [], [helloError]);
+
+      await expect(initReplSet(db, host)).resolves.toBeUndefined();
+
+      expect(helloCalls(command)).toHaveLength(1);
+      expect(warn).toHaveBeenCalledTimes(1);
+      expect(warn).toHaveBeenCalledWith(expect.stringMatching(/writable primary/), helloError);
+    });
+
+    it("does not poll hello when the initiate throws", async () => {
+      const { command, db } = fakeInitDb({ replSet: "rs0" }, [serverError(23, "already initialized")]);
+
+      await expect(initReplSet(db, host)).rejects.toThrow(/already initialized/);
+
+      expect(helloCalls(command)).toHaveLength(0);
+    });
   });
 });

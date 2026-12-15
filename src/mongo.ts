@@ -155,6 +155,32 @@ const getReplSetName = async (db: Db): Promise<string> => {
 const isInvalidReplSetConfig = (err: unknown): err is MongoServerError =>
   err instanceof MongoServerError && err.code === 93;
 
+// Right after replSetInitiate, mongod reports itself PRIMARY while it is still finishing its step-up,
+// and it rejects a reconfig until it is a writable primary. The next work cycle sees this pod as
+// primary and reconfigs to add the other members, so without this wait that reconfig fails and the
+// work loop logs an error for a set that is fine.
+//
+// Not becoming writable in time, or hello itself failing, only warns: the set exists by now, so
+// throwing would only add an error line, and the next cycle carries on from whatever state mongod is in.
+const waitForWritablePrimary = async (db: Db, pollTimes: number, sleepInterval: number): Promise<void> => {
+  for (let poll = 1; poll <= pollTimes; poll++) {
+    let hello: { isWritablePrimary?: boolean };
+    try {
+      hello = await db.admin().command({ hello: 1 });
+    } catch (err) {
+      log.warn("Replica set created, but could not check whether this mongod is a writable primary yet", err);
+      return;
+    }
+    if (hello.isWritablePrimary === true) {
+      return;
+    } else if (poll < pollTimes) {
+      await sleep(sleepInterval);
+    } else {
+      log.warn(`Replica set created, but this mongod is not yet a writable primary after ${pollTimes} checks`);
+    }
+  }
+};
+
 const initReplSet = async (db: Db, host: string): Promise<void> => {
   log.info("initReplSet", host);
 
@@ -177,7 +203,6 @@ const initReplSet = async (db: Db, host: string): Promise<void> => {
   for (let attempt = 1; attempt <= retryTimes; attempt++) {
     try {
       await db.admin().command({ replSetInitiate: rsConfig });
-      return;
     } catch (err) {
       if (!isInvalidReplSetConfig(err)) {
         throw err;
@@ -190,8 +215,12 @@ const initReplSet = async (db: Db, host: string): Promise<void> => {
           `replSetInitiate with member ${host} failed on attempt ${attempt} of ${retryTimes}, retrying in ${sleepInterval}ms: ${err.message}`,
         );
         await sleep(sleepInterval);
+        continue;
       }
     }
+
+    await waitForWritablePrimary(db, retryTimes, sleepInterval);
+    return;
   }
 };
 
