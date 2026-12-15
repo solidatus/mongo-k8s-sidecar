@@ -20,6 +20,14 @@
 # Touching the file kills mongod for real, and the wrapper keeps it down well past
 # MONGODB_UNHEALTHY_SECONDS before restarting it, making both the reap and the re-add observable
 # without the tests needing control of the Docker daemon.
+#
+# mongo-0 runs under a similar wrapper, for the last scenario: a site restored from another site's data.
+# A mongod only reads its replica set config off disk at startup, and rewriting that config needs a
+# mongod that is not in a replica set, so touching /killswitch/clone stops mongod, rewrites its stored
+# config on a standalone mongod to name only another namespace's pod, and starts it again on that. The
+# container itself stays up, as the test runner lives in its network namespace. The restarted mongod
+# joins set "clone" rather than rs0, which stands in for the network that separates two real sites:
+# mongo-1 and mongo-2 still list db-0 in their config, and must not hand it theirs by heartbeat.
 
 networks:
   rs:
@@ -33,7 +41,36 @@ volumes:
 services:
   mongo-0:
     image: mongo:7
-    command: ["mongod", "--replSet", "rs0", "--bind_ip_all"]
+    command:
+      - bash
+      - -c
+      - |
+        rm -f /killswitch/clone
+        mongod --replSet rs0 --bind_ip_all &
+        mongod_pid=$$!
+        while [ ! -f /killswitch/clone ]; do sleep 0.5; done
+        rm -f /killswitch/clone
+        echo "clone switch tripped, restarting mongod on a config from another namespace"
+        kill $$mongod_pid
+        wait $$mongod_pid || true
+        mongod --port 27018 --bind_ip 127.0.0.1 --fork --logpath /tmp/standalone.log
+        mongosh --quiet --port 27018 --eval '
+          const replset = db.getSiblingDB("local").system.replset;
+          const rsConfig = replset.findOne();
+          rsConfig._id = "clone";
+          rsConfig.members = [{ _id: 0, host: "db-0.db.src-ns.svc.cluster.local:27017" }];
+          replset.deleteMany({});
+          replset.insertOne(rsConfig);
+        '
+        mongod --shutdown
+        exec mongod --replSet clone --bind_ip_all
+    # Points the other namespace's pod at an address nothing holds. Left to DNS, the name times out
+    # after 8s per lookup rather than failing, and mongod checking whether it is itself stalls loading
+    # the config for longer than the scenario waits - where cluster DNS would answer at once.
+    extra_hosts:
+      - "db-0.db.src-ns.svc.cluster.local:10.123.45.99"
+    volumes:
+      - killswitch:/killswitch
     networks:
       rs:
         aliases: ["db-0.db.test-ns.svc.cluster.local"]
