@@ -10,7 +10,7 @@ import { sleep } from "../src/utils.js";
 import type { Db } from "mongodb";
 import type { MockInstance } from "vitest";
 
-// The init retry waits between attempts; the tests only care how often, not how long
+// The wait for a writable primary sleeps between polls; the tests only care how often, not how long
 vi.mock("../src/utils.js", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../src/utils.js")>()),
   sleep: vi.fn(() => Promise.resolve()),
@@ -261,26 +261,19 @@ describe("initReplSet", () => {
     });
   });
 
-  it("retries while mongod says the host does not map to it, then succeeds", async () => {
+  it("warns and returns after one attempt when mongod says the host does not map to it", async () => {
+    // Retrying in place would keep the elected mongod without a config, and a peer that probes it
+    // meanwhile sees no set and may run its own election. The next work cycle probes and elects again.
     const { command, db } = fakeInitDb({ replSet: "rs0" }, [hostNotSelf(), hostNotSelf()]);
 
-    await initReplSet(db, host);
+    await expect(initReplSet(db, host)).resolves.toBeUndefined();
 
-    expect(initiateCalls(command)).toHaveLength(3);
-    expect(sleep).toHaveBeenCalledTimes(2);
-  });
-
-  it("gives up after 20 attempts with an error naming the host and carrying mongod's message", async () => {
-    const { command, db } = fakeInitDb(
-      { replSet: "rs0" },
-      Array.from({ length: 25 }, () => hostNotSelf()),
-    );
-
-    const result = initReplSet(db, host);
-
-    await expect(result).rejects.toThrow(host);
-    await expect(result).rejects.toThrow(/No host described in new configuration/);
-    expect(initiateCalls(command)).toHaveLength(20);
+    expect(initiateCalls(command)).toHaveLength(1);
+    expect(helloCalls(command)).toHaveLength(0);
+    expect(sleep).not.toHaveBeenCalled();
+    expect(warn).toHaveBeenCalledTimes(1);
+    expect(warn).toHaveBeenCalledWith(expect.stringContaining(host));
+    expect(warn).toHaveBeenCalledWith(expect.stringMatching(/No host described in new configuration/));
   });
 
   it("throws any other server error at once, without retrying", async () => {

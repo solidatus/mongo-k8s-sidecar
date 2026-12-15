@@ -150,8 +150,8 @@ const getReplSetName = async (db: Db): Promise<string> => {
 
 // InvalidReplicaSetConfig. mongod answers with it while no member host in the config resolves to the
 // mongod itself, which can clear once the pod's DNS name resolves. It also covers configs that never
-// become valid, such as configsvr on a mongod started without --configsvr; those cost the retries
-// before the error surfaces.
+// become valid, such as configsvr on a mongod started without --configsvr; those give one warning
+// per work cycle until someone fixes the setting.
 const isInvalidReplSetConfig = (err: unknown): err is MongoServerError =>
   err instanceof MongoServerError && err.code === 93;
 
@@ -162,6 +162,9 @@ const isInvalidReplSetConfig = (err: unknown): err is MongoServerError =>
 //
 // Not becoming writable in time, or hello itself failing, only warns: the set exists by now, so
 // throwing would only add an error line, and the next cycle carries on from whatever state mongod is in.
+const writablePrimaryPolls = 20;
+const writablePrimaryPollIntervalMs = 500;
+
 const waitForWritablePrimary = async (db: Db, pollTimes: number, sleepInterval: number): Promise<void> => {
   for (let poll = 1; poll <= pollTimes; poll++) {
     let hello: { isWritablePrimary?: boolean };
@@ -197,31 +200,28 @@ const initReplSet = async (db: Db, host: string): Promise<void> => {
 
   // There is no falling back to another host, such as the pod IP, when mongod never accepts `host`:
   // a set created under a name other than the one asked for is the state this init exists to avoid.
-  // The error goes up to the work loop, which logs it and tries again next cycle.
-  const retryTimes = 20;
-  const sleepInterval = 500;
-  for (let attempt = 1; attempt <= retryTimes; attempt++) {
-    try {
-      await db.admin().command({ replSetInitiate: rsConfig });
-    } catch (err) {
-      if (!isInvalidReplSetConfig(err)) {
-        throw err;
-      } else if (attempt === retryTimes) {
-        throw new Error(`replSetInitiate with member ${host} failed on all ${retryTimes} attempts: ${err.message}`, {
-          cause: err,
-        });
-      } else {
-        log.warn(
-          `replSetInitiate with member ${host} failed on attempt ${attempt} of ${retryTimes}, retrying in ${sleepInterval}ms: ${err.message}`,
-        );
-        await sleep(sleepInterval);
-        continue;
-      }
+  //
+  // Nor is there a retry in place. Until an initiate succeeds this mongod has no config, so a peer
+  // sidecar that probes it meanwhile sees "not in a set" and runs its own election over its own pod
+  // list. Retrying here on this cycle's election could then create a second set next to the peer's.
+  // So this cycle gives up, and the next one probes the peers and elects again before it initiates.
+  //
+  // That is a warning and a return rather than a throw: trying again next cycle is the plan here, not
+  // a failure for the work loop to log as an error.
+  try {
+    await db.admin().command({ replSetInitiate: rsConfig });
+  } catch (err) {
+    if (isInvalidReplSetConfig(err)) {
+      log.warn(
+        `replSetInitiate with member ${host} failed: ${err.message}. The next work cycle tries again; check that KUBE_MONGO_SERVICE_NAME names the headless service of the mongo pods`,
+      );
+      return;
+    } else {
+      throw err;
     }
-
-    await waitForWritablePrimary(db, retryTimes, sleepInterval);
-    return;
   }
+
+  await waitForWritablePrimary(db, writablePrimaryPolls, writablePrimaryPollIntervalMs);
 };
 
 const addNewReplSetMembers = async (db: Db, newAddrs: string[], deadAddrs: string[], force: boolean): Promise<void> => {

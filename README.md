@@ -101,8 +101,9 @@ Normalization is on by default, and only those spellings turn it off - any other
 
 When the sidecar creates the replica set, the first member gets its stable network ID in the very first config, so no
 client ever sees the mongod's own host name as a member. If mongod does not accept the stable network ID as its own
-host, the sidecar logs an error with mongod's reason and tries again on the next cycle, rather than creating the set
-under another name.
+host, the sidecar logs a warning with mongod's reason and tries again on the next cycle, rather than creating the set
+under another name. If that warning repeats, check that `KUBE_MONGO_SERVICE_NAME` names the headless service of the
+mongo pods.
 
 The sidecar recognises a pod that is already a member under a name it would not have chosen itself, and will not add a
 second entry for it. That covers the pod IP, the namespace-scoped short name (`mongo-prod-0.mongodb:27017`), and - via
