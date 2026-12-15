@@ -204,13 +204,31 @@ describe("initReplSet", () => {
     expect(initiateCalls(command)).toHaveLength(0);
   });
 
+  it("names the missing role when the user may not read mongod's options", async () => {
+    // getCmdLineOpts is in clusterMonitor, not in clusterManager, which covers the rest of init
+    const unauthorized = serverError(13, "not authorized on admin to execute command { getCmdLineOpts: 1 }");
+    const command = vi.fn((cmd: Record<string, unknown>) =>
+      "getCmdLineOpts" in cmd ? Promise.reject(unauthorized) : Promise.resolve({ ok: 1 }),
+    );
+    const db = { admin: () => ({ command }) } as unknown as Db;
+
+    const result = initReplSet(db, host);
+
+    await expect(result).rejects.toThrow(/clusterMonitor/);
+    await expect(result).rejects.toThrow(/not authorized on admin/);
+    expect(command.mock.calls.some(([cmd]) => "replSetInitiate" in cmd)).toBe(false);
+  });
+
   describe("with MONGODB_CONFIG_SVR on", () => {
+    let previous: boolean;
+
     beforeEach(() => {
+      previous = config.mongo.isConfigSvr;
       config.mongo.isConfigSvr = true;
     });
 
     afterEach(() => {
-      config.mongo.isConfigSvr = false;
+      config.mongo.isConfigSvr = previous;
     });
 
     it("initiates the set as a config server replica set", async () => {

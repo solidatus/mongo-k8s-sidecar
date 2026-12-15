@@ -40,7 +40,7 @@ Boolean variables are read as the literal string `true` unless stated otherwise.
 | KUBE_CLUSTER_SKIP_TLS_VERIFY | NO | false | If `true`, the k8s server's certificate will not be checked for validity. |
 | KUBE_NORMALIZE_MEMBER_HOSTS | NO | true | Existing replica set members whose host is not the pod's stable network ID are renamed to it, one member per work cycle. Set to `false`, `no`, `n` or `0` (case-insensitive) to leave existing member hosts untouched. Any other value - including an unrecognised one - leaves normalization on. |
 | LOG_DEBUG | NO | false | If `true`, logs additional detail, including the full replica set config on every reconfig. |
-| MONGODB_USERNAME | NO | | Configures the mongo username for authentication. Authentication is only used if both this and `MONGODB_PASSWORD` are set. |
+| MONGODB_USERNAME | NO | | Configures the mongo username for authentication. Authentication is only used if both this and `MONGODB_PASSWORD` are set. To create a new replica set the user needs the `clusterMonitor` role on top of `clusterManager` (or `clusterAdmin` or `root`), to read the replica set name from mongod's startup options. |
 | MONGODB_PASSWORD | NO | | Configures the mongo password for authentication. |
 | MONGODB_AUTHDB | NO | | Configures the mongo authentication database. |
 | MONGODB_TLS | NO | false | Enable TLS for MongoDB. |

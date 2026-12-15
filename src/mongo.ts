@@ -121,10 +121,24 @@ const replSetReconfig = async (db: Db, rsConfig: ReplSetConfig, force: boolean =
 // The set name mongod was started with: --replSet on the command line, replication.replSetName in a
 // config file. --replSet can carry a seed list after the name (rs0/host-a:27017,host-b:27017), which
 // is not part of the name.
+//
+// Before the set exists, hello leaves out setName and replSetGetStatus fails with NotYetInitialized,
+// so the name has to come from getCmdLineOpts. That is the one command here that needs clusterMonitor
+// rather than clusterManager, so an Unauthorized answer names that role.
 const getReplSetName = async (db: Db): Promise<string> => {
-  const cmdLineOpts = (await db.admin().command({ getCmdLineOpts: 1 })) as {
-    parsed?: { replication?: { replSet?: string; replSetName?: string } };
-  };
+  let cmdLineOpts: { parsed?: { replication?: { replSet?: string; replSetName?: string } } };
+  try {
+    cmdLineOpts = await db.admin().command({ getCmdLineOpts: 1 });
+  } catch (err) {
+    if (err instanceof MongoServerError && err.code === 13) {
+      throw new Error(
+        `Cannot read the replica set name: the MONGODB_USERNAME user lacks the getCmdLineOpts privilege, which the clusterMonitor role grants: ${err.message}`,
+        { cause: err },
+      );
+    } else {
+      throw err;
+    }
+  }
   const replication = cmdLineOpts.parsed?.replication;
   const setName = (replication?.replSetName ?? replication?.replSet ?? "").split("/")[0]!.trim();
   if (setName === "") {
