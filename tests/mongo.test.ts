@@ -1,9 +1,18 @@
-import { describe, expect, it, vi } from "vitest";
+import { MongoServerError } from "mongodb";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-import { renameReplSetMember } from "../src/mongo.js";
+import { config } from "../src/config.js";
+import { initReplSet, renameReplSetMember } from "../src/mongo.js";
 import { ReplSetConfig } from "../src/types.js";
+import { sleep } from "../src/utils.js";
 
 import type { Db } from "mongodb";
+
+// The init retry waits between attempts; the tests only care how often, not how long
+vi.mock("../src/utils.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../src/utils.js")>()),
+  sleep: vi.fn(() => Promise.resolve()),
+}));
 
 const PORT = 27017;
 
@@ -112,5 +121,136 @@ describe("renameReplSetMember", () => {
     await renameReplSetMember(db, fqdn, fqdn);
 
     expect(command).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("initReplSet", () => {
+  const host = `db-0.db.test-ns.svc.cluster.local:${PORT}`;
+
+  const serverError = (code: number, message: string) => {
+    const err = new MongoServerError({ message });
+    err.code = code;
+    return err;
+  };
+
+  // What mongod answers while the host given for member 0 does not resolve to this mongod
+  const hostNotSelf = () =>
+    serverError(
+      93,
+      "No host described in new configuration with {version: 1, term: 0} for replica set rs0 maps to this node",
+    );
+
+  // getCmdLineOpts answers with the replication options mongod was started with. replSetInitiate
+  // answers from the queue in order, then succeeds once the queue is empty.
+  const fakeInitDb = (replication: Record<string, unknown> | undefined, initiateErrors: Error[] = []) => {
+    const command = vi.fn((cmd: Record<string, unknown>) => {
+      if ("getCmdLineOpts" in cmd) {
+        return Promise.resolve({ parsed: replication === undefined ? {} : { replication } });
+      }
+      if ("replSetInitiate" in cmd) {
+        const err = initiateErrors.shift();
+        return err === undefined ? Promise.resolve({ ok: 1 }) : Promise.reject(err);
+      }
+      return Promise.reject(new Error(`unexpected command ${JSON.stringify(cmd)}`));
+    });
+
+    return { command, db: { admin: () => ({ command }) } as unknown as Db };
+  };
+
+  const initiateCalls = (command: ReturnType<typeof fakeInitDb>["command"]) =>
+    command.mock.calls.map((call) => call[0]).filter((cmd) => "replSetInitiate" in cmd);
+
+  beforeEach(() => {
+    vi.mocked(sleep).mockClear();
+  });
+
+  it("initiates once with the given host as the only member, and reconfigs nothing after", async () => {
+    // An empty initiate lets mongod write its own host name first and leaves the rename to a later
+    // reconfig - a client that connects in between keeps a host name nothing else resolves
+    const { command, db } = fakeInitDb({ replSet: "rs0" });
+
+    await initReplSet(db, host);
+
+    expect(initiateCalls(command)).toEqual([
+      { replSetInitiate: { _id: "rs0", configsvr: false, members: [{ _id: 0, host }] } },
+    ]);
+    expect(command.mock.calls.some(([cmd]) => "replSetReconfig" in cmd)).toBe(false);
+  });
+
+  it("takes the set name from replication.replSetName when mongod was started from a config file", async () => {
+    const { command, db } = fakeInitDb({ replSetName: "rs-from-file" });
+
+    await initReplSet(db, host);
+
+    expect(initiateCalls(command)[0]).toMatchObject({ replSetInitiate: { _id: "rs-from-file" } });
+  });
+
+  it("drops the seed list from a --replSet value given as name/seeds", async () => {
+    const { command, db } = fakeInitDb({ replSet: "rs0/seed-a:27017,seed-b:27017" });
+
+    await initReplSet(db, host);
+
+    expect(initiateCalls(command)[0]).toMatchObject({ replSetInitiate: { _id: "rs0" } });
+  });
+
+  it.each([
+    ["no replication options at all", undefined],
+    ["an empty replSet", { replSet: "" }],
+    ["a blank replSetName", { replSetName: "   " }],
+  ])("refuses to initiate when mongod has %s", async (_, replication) => {
+    const { command, db } = fakeInitDb(replication);
+
+    await expect(initReplSet(db, host)).rejects.toThrow(/replica set name/);
+    expect(initiateCalls(command)).toHaveLength(0);
+  });
+
+  describe("with MONGODB_CONFIG_SVR on", () => {
+    beforeEach(() => {
+      config.mongo.isConfigSvr = true;
+    });
+
+    afterEach(() => {
+      config.mongo.isConfigSvr = false;
+    });
+
+    it("initiates the set as a config server replica set", async () => {
+      const { command, db } = fakeInitDb({ replSet: "rs0" });
+
+      await initReplSet(db, host);
+
+      expect(initiateCalls(command)[0]).toMatchObject({ replSetInitiate: { configsvr: true } });
+    });
+  });
+
+  it("retries while mongod says the host does not map to it, then succeeds", async () => {
+    const { command, db } = fakeInitDb({ replSet: "rs0" }, [hostNotSelf(), hostNotSelf()]);
+
+    await initReplSet(db, host);
+
+    expect(initiateCalls(command)).toHaveLength(3);
+    expect(sleep).toHaveBeenCalledTimes(2);
+  });
+
+  it("gives up after 20 attempts with an error naming the host and carrying mongod's message", async () => {
+    const { command, db } = fakeInitDb(
+      { replSet: "rs0" },
+      Array.from({ length: 25 }, () => hostNotSelf()),
+    );
+
+    const result = initReplSet(db, host);
+
+    await expect(result).rejects.toThrow(host);
+    await expect(result).rejects.toThrow(/No host described in new configuration/);
+    expect(initiateCalls(command)).toHaveLength(20);
+  });
+
+  it("throws any other server error at once, without retrying", async () => {
+    // 23 is what a second initiate gets once another sidecar has already created the set
+    const alreadyInitialized = serverError(23, "already initialized");
+    const { command, db } = fakeInitDb({ replSet: "rs0" }, [alreadyInitialized]);
+
+    await expect(initReplSet(db, host)).rejects.toBe(alreadyInitialized);
+    expect(initiateCalls(command)).toHaveLength(1);
+    expect(sleep).not.toHaveBeenCalled();
   });
 });

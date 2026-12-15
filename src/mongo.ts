@@ -118,31 +118,65 @@ const replSetReconfig = async (db: Db, rsConfig: ReplSetConfig, force: boolean =
   await db.admin().command({ replSetReconfig: rsConfig, force: force });
 };
 
+// The set name mongod was started with: --replSet on the command line, replication.replSetName in a
+// config file. --replSet can carry a seed list after the name (rs0/host-a:27017,host-b:27017), which
+// is not part of the name.
+const getReplSetName = async (db: Db): Promise<string> => {
+  const cmdLineOpts = (await db.admin().command({ getCmdLineOpts: 1 })) as {
+    parsed?: { replication?: { replSet?: string; replSetName?: string } };
+  };
+  const replication = cmdLineOpts.parsed?.replication;
+  const setName = (replication?.replSetName ?? replication?.replSet ?? "").split("/")[0]!.trim();
+  if (setName === "") {
+    throw new Error("mongod was started without a replica set name (--replSet or replication.replSetName)");
+  }
+
+  return setName;
+};
+
+// InvalidReplicaSetConfig. mongod answers with it while no member host in the config resolves to the
+// mongod itself, which can clear once the pod's DNS name resolves. It also covers configs that never
+// become valid, such as configsvr on a mongod started without --configsvr; those cost the retries
+// before the error surfaces.
+const isInvalidReplSetConfig = (err: unknown): err is MongoServerError =>
+  err instanceof MongoServerError && err.code === 93;
+
 const initReplSet = async (db: Db, host: string): Promise<void> => {
   log.info("initReplSet", host);
 
-  await db.admin().command({ replSetInitiate: {} });
-
-  const rsConfig = await replSetGetConfig(db);
+  // Initiate with the whole config rather than an empty one. Given no config, mongod creates the
+  // first member under its own host name, and only a follow-up reconfig moved it to `host`. A client
+  // that connected in between learned the mongod's own host name as the member's, which nothing
+  // outside the pod resolves, and stayed stuck on it until restarted.
+  const rsConfig = {
+    _id: await getReplSetName(db),
+    configsvr: config.mongo.isConfigSvr,
+    members: [{ _id: 0, host }],
+  };
   log.info("initial rsConfig", rsConfig);
 
-  rsConfig.configsvr = config.mongo.isConfigSvr;
-  rsConfig.members[0]!.host = host;
-
+  // There is no falling back to another host, such as the pod IP, when mongod never accepts `host`:
+  // a set created under a name other than the one asked for is the state this init exists to avoid.
+  // The error goes up to the work loop, which logs it and tries again next cycle.
   const retryTimes = 20;
   const sleepInterval = 500;
-  for (let i = 0; i < retryTimes; i++) {
+  for (let attempt = 1; attempt <= retryTimes; attempt++) {
     try {
-      await replSetReconfig(db, rsConfig);
-      break;
+      await db.admin().command({ replSetInitiate: rsConfig });
+      return;
     } catch (err) {
-      if (i === retryTimes - 1) {
-        // last attempt failed
+      if (!isInvalidReplSetConfig(err)) {
         throw err;
+      } else if (attempt === retryTimes) {
+        throw new Error(`replSetInitiate with member ${host} failed on all ${retryTimes} attempts: ${err.message}`, {
+          cause: err,
+        });
+      } else {
+        log.warn(
+          `replSetInitiate with member ${host} failed on attempt ${attempt} of ${retryTimes}, retrying in ${sleepInterval}ms: ${err.message}`,
+        );
+        await sleep(sleepInterval);
       }
-
-      log.warn(`replSetReconfig failed, retrying in ${sleepInterval}ms`);
-      await sleep(sleepInterval);
     }
   }
 };

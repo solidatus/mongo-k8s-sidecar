@@ -661,6 +661,15 @@ describe("workloop on a replica set that does not exist yet", () => {
     expect(initReplSet).toHaveBeenCalledWith(db, fqdn("db-0"));
   });
 
+  it("seeds the set with the pod IP when the elected pod has no name to build an FQDN from", async () => {
+    const nameless = { metadata: {}, spec: {}, status: { phase: "Running", podIP: "10.0.0.1" } } as V1Pod;
+    vi.mocked(getMongoPods).mockResolvedValue([higher, nameless]);
+
+    await workloop();
+
+    expect(initReplSet).toHaveBeenCalledWith(db, `10.0.0.1:${PORT}`);
+  });
+
   it("does not initiate a set when a peer is already in one", async () => {
     vi.mocked(getMongoPods).mockResolvedValue([self, higher]);
     vi.mocked(isInReplSet).mockResolvedValue(true);

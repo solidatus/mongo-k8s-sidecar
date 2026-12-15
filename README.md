@@ -99,6 +99,11 @@ renames existing members onto it - one member per work cycle, in its own reconfi
 Normalization is on by default, and only those spellings turn it off - any other value, including a typo such as `off` or
 `disabled`, leaves it on.
 
+When the sidecar creates the replica set, the first member gets its stable network ID in the very first config, so no
+client ever sees the mongod's own host name as a member. If mongod does not accept the stable network ID as its own
+host, the sidecar logs an error with mongod's reason and tries again on the next cycle, rather than creating the set
+under another name.
+
 The sidecar recognises a pod that is already a member under a name it would not have chosen itself, and will not add a
 second entry for it. That covers the pod IP, the namespace-scoped short name (`mongo-prod-0.mongodb:27017`), and - via
 mongod's own `self` flag - a name that identifies no pod at all, such as a bare headless service name. Adding a duplicate
