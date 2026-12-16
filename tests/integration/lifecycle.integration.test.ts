@@ -1,6 +1,7 @@
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 
 import {
+  cloneMongod,
   closePeerClients,
   configOf,
   killMongod,
@@ -163,5 +164,25 @@ describe("replica set lifecycle", () => {
       const status = await statusOf(0);
       return status.members?.length === 3 && status.members.every((m) => m.health === 1);
     }, "the re-added member to become healthy");
+  });
+
+  // Last, because it takes db-0 out of the set for good. The clone site has the one pod; mongo-1 and
+  // mongo-2 stand for the source site and play no part.
+  it("drops the source site's member from a cloned config and elects a primary without the force grace", async () => {
+    vi.mocked(getMongoPods).mockResolvedValue([pod(0)]);
+    await cloneMongod();
+
+    // The force waits one work cycle (MONGODB_LOOP_SLEEP_SECONDS, 2s in vitest.integration.config.mts),
+    // which leaves this well inside MONGODB_FORCE_RECONFIG_GRACE_SECONDS (15s there): a fix that still
+    // waited out the force grace, or kept the source member, cannot get here in time
+    await driveUntil(
+      async () => (await statusOf(0)).members?.some((m) => m.self && m.stateStr === "PRIMARY") === true,
+      async () => `db-0 to become primary of the cloned set, members: ${await memberView()}`,
+      10_000,
+    );
+
+    // Only a real mongod can say whether it takes this forced reconfig from a node missing from its own
+    // config, which removes the source member and gives its _id to this pod
+    expect(await memberHosts()).toEqual([podFqdn(0)]);
   });
 });

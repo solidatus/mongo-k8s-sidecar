@@ -1,5 +1,5 @@
 import { writeFile } from "fs/promises";
-import { MongoClient } from "mongodb";
+import { MongoClient, MongoServerError } from "mongodb";
 
 import { sleep } from "../../src/utils.js";
 
@@ -113,6 +113,34 @@ const killMongod = async (index: number): Promise<void> => {
   await until(async () => !(await ping(index)), `mongod db-${index} to stop answering`, { timeoutMs: 30_000 });
 };
 
+// Only db-0's container runs mongod under the clone wrapper - see docker-compose.itest.yml
+const CLONE_INDEX = 0;
+const CLONE_FILE = "/killswitch/clone";
+
+// Restart db-0's mongod on the config a site restored from another site's data holds: one member, the
+// source site's pod in another namespace. Returns once mongod is back and answers replSetGetStatus with
+// error 93, InvalidReplicaSetConfig, as it can't find itself in that config - the state under test.
+const cloneMongod = async (): Promise<void> => {
+  await writeFile(CLONE_FILE, "");
+  await dropPeerClient(CLONE_INDEX);
+
+  await until(
+    async () => {
+      try {
+        await statusOf(CLONE_INDEX);
+        return false;
+      } catch (err) {
+        if (err instanceof MongoServerError && err.code === 93) {
+          return true;
+        }
+        throw err;
+      }
+    },
+    `mongod db-${CLONE_INDEX} to come back on the cloned config`,
+    { timeoutMs: 60_000 },
+  );
+};
+
 type UntilOptions = {
   intervalMs?: number;
   timeoutMs?: number;
@@ -151,6 +179,7 @@ const until = async (
 };
 
 export {
+  cloneMongod,
   closePeerClients,
   configOf,
   killMongod,
