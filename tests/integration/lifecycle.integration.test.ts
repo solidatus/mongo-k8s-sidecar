@@ -172,8 +172,9 @@ describe("replica set lifecycle", () => {
     vi.mocked(getMongoPods).mockResolvedValue([pod(0)]);
     await cloneMongod();
 
-    // Well inside MONGODB_FORCE_RECONFIG_GRACE_SECONDS (15s in vitest.integration.config.mts): a fix
-    // that still waited out the force grace, or kept the source member, cannot get here in time
+    // The force waits one work cycle (MONGODB_LOOP_SLEEP_SECONDS, 2s in vitest.integration.config.mts),
+    // which leaves this well inside MONGODB_FORCE_RECONFIG_GRACE_SECONDS (15s there): a fix that still
+    // waited out the force grace, or kept the source member, cannot get here in time
     await driveUntil(
       async () => (await statusOf(0)).members?.some((m) => m.self && m.stateStr === "PRIMARY") === true,
       async () => `db-0 to become primary of the cloned set, members: ${await memberView()}`,

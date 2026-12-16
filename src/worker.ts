@@ -229,12 +229,17 @@ const invalidReplicaSet = async (db: Db, pods: V1Pod[], gate: ForceGate = forceR
   // which reconfigures nothing, so a loop with nothing to do doesn't consume the grace.
   //
   // When every member is foreign, none of them is a pod this sidecar manages, and no primary that
-  // would add this pod can come out of waiting, so the wait is skipped. That wait is also what gives the pod lists time to agree, so two sidecars
-  // can now both win the election and force at once, and one of the two updates is lost. Whatever it
-  // added is still a running pod though: the config that wins elects a primary, and that primary's
-  // sidecar adds back any running pod it lacks on its next loop. The second clock still holds, so
-  // this pod doesn't force again before its first one has landed. An empty member list is not
-  // treated as all foreign: it names no other namespace, so it keeps the wait.
+  // would add this pod can come out of waiting, so the first wait is cut to one work cycle. It can't go
+  // altogether. Each sidecar forces its own mongod, which is not in the config it holds, so no config
+  // is shared and no update is lost; the worst case is two sidecars that both win the election. Each
+  // then writes a config that leaves the other's pod out, and both mongods become primary of a set
+  // with the same name and id, until one is added to the other's set and one side rolls back its
+  // writes. Two sidecars only both win when their pod lists disagree: sidecars that see the same list
+  // pick the same winner. They disagree when a pod has started but doesn't show as Running with an IP
+  // yet in one of them, as when several restored pods start at once. One work cycle lets such a pod
+  // show up in the next pod list, which the force is then built from. The second clock still holds,
+  // so this pod doesn't force again before its first one has landed. An empty member list is not
+  // treated as all foreign: it names no other namespace, so it keeps the full wait.
   const now = new Date().getTime();
   const canElectOnItsOwn = members.length === 0 || addrForeign.length < members.length;
   if (!forceReconfigAllowed(gate, now, canElectOnItsOwn)) {
@@ -412,17 +417,27 @@ const clearForceGate = (gate: ForceGate): void => {
   delete gate.lastForcedAt;
 };
 
-// canElectOnItsOwn false skips the first clock, for a config with no member this sidecar manages.
+// canElectOnItsOwn false cuts the first clock to one work cycle, for a config with no member this
+// sidecar manages. Never longer than the force grace, and written as a comparison rather than
+// Math.min so a loop sleep that is not a number keeps the force grace instead of dropping the wait.
 const forceReconfigAllowed = (gate: ForceGate, now: number, canElectOnItsOwn: boolean = true): boolean => {
-  const graceMs = config.mongo.forceReconfigGraceSeconds * 1000;
+  const graceSeconds = config.mongo.forceReconfigGraceSeconds;
+  const graceMs = graceSeconds * 1000;
+  const loopSleepSeconds = config.mongo.loopSleepSeconds;
+  const oneCycleSeconds = loopSleepSeconds < graceSeconds ? loopSleepSeconds : graceSeconds;
+  const firstWaitSeconds = canElectOnItsOwn ? graceSeconds : oneCycleSeconds;
 
   gate.forceNeededSince ??= now;
 
   const neededForSeconds = Math.round((now - gate.forceNeededSince) / 1000);
-  if (canElectOnItsOwn && now - gate.forceNeededSince < graceMs) {
-    log.info("Withholding forced reconfig, giving the set time to elect a primary of its own", {
+  if (now - gate.forceNeededSince < firstWaitSeconds * 1000) {
+    const reason =
+      canElectOnItsOwn ?
+        "giving the set time to elect a primary of its own"
+      : "giving the pod list one work cycle to show every running pod";
+    log.info(`Withholding forced reconfig, ${reason}`, {
       neededForSeconds,
-      waitingForSeconds: config.mongo.forceReconfigGraceSeconds,
+      waitingForSeconds: firstWaitSeconds,
     });
     return false;
   }

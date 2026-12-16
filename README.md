@@ -32,7 +32,7 @@ Boolean variables are read as the literal string `true` unless stated otherwise.
 | MONGODB_LOOP_SLEEP_SECONDS | NO | 5 | This is how long to sleep between work cycles. |
 | MONGODB_UNHEALTHY_SECONDS | NO | 15 | This is how many seconds a replica set member that has been reachable at least once has to get healthy again before automatically being removed from the replica set. |
 | MONGODB_STARTUP_GRACE_SECONDS | NO | 300 | This is how many seconds a member that has never been reachable is given before being removed. A mongod loading a large dataset is not reachable yet but its pod is Running, so removing it early only gets it re-added on the next cycle. Values below MONGODB_UNHEALTHY_SECONDS are ignored. |
-| MONGODB_FORCE_RECONFIG_GRACE_SECONDS | NO | 30 | This is how many seconds the set is left to elect a primary of its own before a sidecar writes a forced reconfig, and how long it then waits before writing another. A forced reconfig skips MongoDB's config version check, so two sidecars writing one at the same time lose one of the two updates; the wait keeps that to states the set cannot get out of by itself. Should comfortably exceed the replica set's `electionTimeoutMillis` (10s by default). The first wait is skipped for a config whose members are all foreign members, see below. |
+| MONGODB_FORCE_RECONFIG_GRACE_SECONDS | NO | 30 | This is how many seconds the set is left to elect a primary of its own before a sidecar writes a forced reconfig, and how long it then waits before writing another. A forced reconfig skips MongoDB's config version check, so two sidecars writing one at the same time lose one of the two updates; the wait keeps that to states the set cannot get out of by itself. Should comfortably exceed the replica set's `electionTimeoutMillis` (10s by default). For a config whose members are all foreign members, the first wait is cut to one work cycle (MONGODB_LOOP_SLEEP_SECONDS), see below. |
 | MONGODB_PORT | NO | 27017 | Configures the mongo port, allows the usage of non-standard ports. |
 | MONGODB_CONFIG_SVR | NO | false | Configures the [configsvr](https://docs.mongodb.com/manual/reference/replica-configuration/#rsconf.configsvr) variable when initializing the replicaset. Accepts `y`, `yes`, `true` or `1`. |
 | KUBE_MONGO_SERVICE_NAME | NO | db | This should point to the MongoDB Kubernetes (headless) service that identifies all the pods. It is used for setting up the DNS configuration for the mongo pods, instead of the default pod IPs. Works only with the StatefulSets' stable network ID. |
@@ -128,9 +128,11 @@ sidecar cannot see or manage the pod behind a foreign member. A site restored fr
 source site's replica set config, which names only the source site's pods, and mongod reports it as invalid
 (`InvalidReplicaSetConfig`) because it cannot find itself in it. On an invalid config the sidecar removes every foreign
 member in the same forced reconfig that adds the running pods. When every member is a foreign member, none of them is a
-pod the sidecar manages and waiting cannot produce a primary that adds this pod, so the sidecar does this on its first work cycle instead of waiting
-`MONGODB_FORCE_RECONFIG_GRACE_SECONDS` first. A replica set that spans namespaces on purpose therefore loses its members
-in other namespaces whenever its config turns invalid on a pod the sidecar runs in. While the config is valid, a foreign
+pod the sidecar manages and waiting cannot produce a primary that adds this pod, so the sidecar waits only one work
+cycle (`MONGODB_LOOP_SLEEP_SECONDS`, default `5`, but never longer than `MONGODB_FORCE_RECONFIG_GRACE_SECONDS`). That
+cycle lets a pod that has just started show up as Running in the next pod list, so sidecars that start together see
+the same pods and pick the same one to write the config. A replica set that spans namespaces on purpose therefore loses
+its members in other namespaces whenever its config turns invalid on a pod the sidecar runs in. While the config is valid, a foreign
 member is removed like any other unhealthy member, after `MONGODB_UNHEALTHY_SECONDS` or `MONGODB_STARTUP_GRACE_SECONDS`.
 
 #### MongoDB Command
@@ -240,7 +242,9 @@ mongo-0 runs under a similar wrapper for the restored-site scenario. Touching a 
 same volume makes it stop mongod, rewrite the stored replica set config on a standalone mongod so its
 only member is a pod in another namespace, and start mongod again on that config. The restarted
 mongod joins a set with another name, which stands in for the network between two real sites: mongo-1
-and mongo-2 still list mongo-0 in their config and must not hand it theirs by heartbeat.
+and mongo-2 still list mongo-0 in their config and must not hand it theirs by heartbeat. The scenario
+expects a primary well before the force grace runs out, so `MONGODB_LOOP_SLEEP_SECONDS`, the one work
+cycle the sidecar waits there, is pinned low as well.
 
 Not covered yet: authenticated connections (needs a keyfile, and the localhost exception makes
 bootstrapping one awkward while the sidecar is the thing doing `replSetInitiate`), TLS, and configsvr

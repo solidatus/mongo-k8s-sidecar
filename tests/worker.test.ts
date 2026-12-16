@@ -28,6 +28,7 @@ vi.mock("../src/utils.js", async (importOriginal) => ({
   getLocalIp: () => LOCAL_IP,
 }));
 
+const { config: sidecarConfig } = await import("../src/config.js");
 const { getMongoPods } = await import("../src/k8s.js");
 const {
   addNewReplSetMembers,
@@ -63,6 +64,7 @@ const PORT = 27017;
 const UNHEALTHY_MS = 15 * 1000;
 const STARTUP_GRACE_MS = 300 * 1000;
 const FORCE_GRACE_MS = 30 * 1000;
+const LOOP_SLEEP_MS = 5 * 1000;
 
 const fqdn = (hostname: string, service: string = SERVICE, namespace: string = NAMESPACE): string =>
   `${hostname}.${service}.${namespace}.svc.cluster.local:${PORT}`;
@@ -634,9 +636,15 @@ describe("workloop on an invalid replica set config", () => {
 
   // A site cloned from another site's data holds the source site's config: every member is a pod in
   // the source namespace. None of them is a pod this sidecar manages, so there is no primary to wait for
-  // and keeping them leaves the set without one until the startup grace reaps them.
+  // and keeping them leaves the set without one until the startup grace reaps them. The force still
+  // waits one work cycle, so it is built from a pod list that has caught up with pods just started.
   describe("holding members in another namespace", () => {
     const foreign = fqdn("db-0", SERVICE, "src-ns");
+    const loopSleepSeconds = sidecarConfig.mongo.loopSleepSeconds;
+
+    afterEach(() => {
+      sidecarConfig.mongo.loopSleepSeconds = loopSleepSeconds;
+    });
 
     const oneLoop = async (pods: V1Pod[], config: ReplSetConfig) => {
       vi.mocked(getMongoPods).mockResolvedValue(pods);
@@ -647,18 +655,43 @@ describe("workloop on an invalid replica set config", () => {
       expect(consoleError).not.toHaveBeenCalled();
     };
 
-    it("drops them and adds this pod on the first loop when every member is in another namespace", async () => {
+    it("drops them and adds this pod one work cycle after first seeing every member in another namespace", async () => {
+      await oneLoop([self], rsConfig(configMember(foreign)));
+      expect(addNewReplSetMembers).not.toHaveBeenCalled();
+
+      vi.advanceTimersByTime(LOOP_SLEEP_MS - 1000);
+      await oneLoop([self], rsConfig(configMember(foreign)));
+      expect(addNewReplSetMembers).not.toHaveBeenCalled();
+
+      // Well short of the force grace
+      vi.advanceTimersByTime(1000);
       await oneLoop([self], rsConfig(configMember(foreign)));
 
       expect(addNewReplSetMembers).toHaveBeenCalledTimes(1);
       expect(addNewReplSetMembers).toHaveBeenCalledWith(db, [fqdn("db-0")], [foreign], true);
     });
 
-    it("does not force again on the next loop, before the first force has had time to land", async () => {
+    it("does not force again a work cycle later, before the first force has had time to land", async () => {
       await oneLoop([self], rsConfig(configMember(foreign)));
+      vi.advanceTimersByTime(LOOP_SLEEP_MS);
+      await oneLoop([self], rsConfig(configMember(foreign)));
+      expect(addNewReplSetMembers).toHaveBeenCalledTimes(1);
+
+      vi.advanceTimersByTime(LOOP_SLEEP_MS);
       await oneLoop([self], rsConfig(configMember(foreign)));
 
       expect(addNewReplSetMembers).toHaveBeenCalledTimes(1);
+    });
+
+    it.each([
+      ["longer than the force grace", 60],
+      ["not a number", NaN],
+    ])("waits the force grace when MONGODB_LOOP_SLEEP_SECONDS is %s", async (_, seconds) => {
+      sidecarConfig.mongo.loopSleepSeconds = seconds;
+
+      await runLoop([self], rsConfig(configMember(foreign)));
+
+      expect(addNewReplSetMembers).toHaveBeenCalledWith(db, [fqdn("db-0")], [foreign], true);
     });
 
     it("drops them alongside a member of this namespace, but only after the force grace", async () => {
