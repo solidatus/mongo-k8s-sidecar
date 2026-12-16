@@ -28,6 +28,7 @@ vi.mock("../src/utils.js", async (importOriginal) => ({
   getLocalIp: () => LOCAL_IP,
 }));
 
+const { config: sidecarConfig } = await import("../src/config.js");
 const { getMongoPods } = await import("../src/k8s.js");
 const {
   addNewReplSetMembers,
@@ -63,6 +64,7 @@ const PORT = 27017;
 const UNHEALTHY_MS = 15 * 1000;
 const STARTUP_GRACE_MS = 300 * 1000;
 const FORCE_GRACE_MS = 30 * 1000;
+const LOOP_SLEEP_MS = 5 * 1000;
 
 const fqdn = (hostname: string, service: string = SERVICE, namespace: string = NAMESPACE): string =>
   `${hostname}.${service}.${namespace}.svc.cluster.local:${PORT}`;
@@ -576,8 +578,9 @@ describe("workloop on an invalid replica set config", () => {
     vi.useRealTimers();
   });
 
-  // Two loops with the force grace between them: error 93 is fixed by a forced reconfig, and the
-  // first sighting of it only starts that clock
+  // Loops across the force grace: error 93 is fixed by a forced reconfig, and the first sighting of
+  // it only starts that clock. The loop just before the grace runs out must not force either, so a
+  // config that only waits one work cycle (every member foreign) can't pass for one that waits the grace.
   const runLoop = async (pods: V1Pod[], config: ReplSetConfig) => {
     vi.mocked(getMongoPods).mockResolvedValue(pods);
     vi.mocked(replSetGetConfig).mockResolvedValue(config);
@@ -585,7 +588,11 @@ describe("workloop on an invalid replica set config", () => {
     await workloop();
     expect(addNewReplSetMembers).not.toHaveBeenCalled();
 
-    vi.advanceTimersByTime(FORCE_GRACE_MS + 1000);
+    vi.advanceTimersByTime(FORCE_GRACE_MS - 1000);
+    await workloop();
+    expect(addNewReplSetMembers).not.toHaveBeenCalled();
+
+    vi.advanceTimersByTime(2000);
     await workloop();
 
     expect(consoleError).not.toHaveBeenCalled();
@@ -631,6 +638,94 @@ describe("workloop on an invalid replica set config", () => {
     expect(replSetGetConfig).not.toHaveBeenCalled();
     expect(addNewReplSetMembers).not.toHaveBeenCalled();
   });
+
+  // A site cloned from another site's data holds the source site's config: every member is a pod in
+  // the source namespace. None of them is a pod this sidecar manages, so there is no primary to wait for
+  // and keeping them leaves the set without one until the startup grace reaps them. The force still
+  // waits one work cycle, so it is built from a pod list that has caught up with pods just started.
+  describe("holding members in another namespace", () => {
+    const foreign = fqdn("db-0", SERVICE, "src-ns");
+    const loopSleepSeconds = sidecarConfig.mongo.loopSleepSeconds;
+
+    afterEach(() => {
+      sidecarConfig.mongo.loopSleepSeconds = loopSleepSeconds;
+    });
+
+    const oneLoop = async (pods: V1Pod[], config: ReplSetConfig) => {
+      vi.mocked(getMongoPods).mockResolvedValue(pods);
+      vi.mocked(replSetGetConfig).mockResolvedValue(config);
+
+      await workloop();
+
+      expect(consoleError).not.toHaveBeenCalled();
+    };
+
+    it("drops them and adds this pod one work cycle after first seeing every member in another namespace", async () => {
+      await oneLoop([self], rsConfig(configMember(foreign)));
+      expect(addNewReplSetMembers).not.toHaveBeenCalled();
+
+      vi.advanceTimersByTime(LOOP_SLEEP_MS - 1000);
+      await oneLoop([self], rsConfig(configMember(foreign)));
+      expect(addNewReplSetMembers).not.toHaveBeenCalled();
+
+      // Well short of the force grace
+      vi.advanceTimersByTime(1000);
+      await oneLoop([self], rsConfig(configMember(foreign)));
+
+      expect(addNewReplSetMembers).toHaveBeenCalledTimes(1);
+      expect(addNewReplSetMembers).toHaveBeenCalledWith(db, [fqdn("db-0")], [foreign], true);
+    });
+
+    it("does not force again a work cycle later, before the first force has had time to land", async () => {
+      await oneLoop([self], rsConfig(configMember(foreign)));
+      vi.advanceTimersByTime(LOOP_SLEEP_MS);
+      await oneLoop([self], rsConfig(configMember(foreign)));
+      expect(addNewReplSetMembers).toHaveBeenCalledTimes(1);
+
+      vi.advanceTimersByTime(LOOP_SLEEP_MS);
+      await oneLoop([self], rsConfig(configMember(foreign)));
+
+      expect(addNewReplSetMembers).toHaveBeenCalledTimes(1);
+    });
+
+    it.each([
+      ["longer than the force grace", 60],
+      ["not a number", NaN],
+    ])("waits the force grace when MONGODB_LOOP_SLEEP_SECONDS is %s", async (_, seconds) => {
+      sidecarConfig.mongo.loopSleepSeconds = seconds;
+
+      await runLoop([self], rsConfig(configMember(foreign)));
+
+      expect(addNewReplSetMembers).toHaveBeenCalledWith(db, [fqdn("db-0")], [foreign], true);
+    });
+
+    it("drops them alongside a member of this namespace, but only after the force grace", async () => {
+      // A member of our own namespace could still be part of a set that elects on its own, so the
+      // fence stays - only the foreign member is no reason to wait
+      await runLoop([self, other], rsConfig(configMember(foreign), configMember(fqdn("db-1"), 1)));
+
+      expect(addNewReplSetMembers).toHaveBeenCalledWith(db, [fqdn("db-0")], [foreign], true);
+    });
+
+    it.each([
+      ["a pod IP", `10.0.0.9:${PORT}`],
+      ["a bare pod name", `db-9:${PORT}`],
+      ["a namespace-scoped short name", `db-9.db:${PORT}`],
+      ["a pod behind another service in this namespace", fqdn("db-9", "other-svc")],
+      ["a DNS name outside the cluster", `mongo.example.com:${PORT}`],
+      ["a DNS name outside the cluster with as many labels as a stable network ID", `mongo.db.example.com:${PORT}`],
+    ])("keeps %s and the force grace, as it names no other namespace", async (_, host) => {
+      await runLoop([self], rsConfig(configMember(host)));
+
+      expect(addNewReplSetMembers).toHaveBeenCalledWith(db, [fqdn("db-0")], [], true);
+    });
+
+    it("keeps the force grace for a config with no members at all, which names no other namespace", async () => {
+      await runLoop([self], rsConfig());
+
+      expect(addNewReplSetMembers).toHaveBeenCalledWith(db, [fqdn("db-0")], [], true);
+    });
+  });
 });
 
 // The bootstrap path is the one place an address is taken from the pod list rather than from the
@@ -661,6 +756,15 @@ describe("workloop on a replica set that does not exist yet", () => {
     expect(initReplSet).toHaveBeenCalledWith(db, fqdn("db-0"));
   });
 
+  it("seeds the set with the pod IP when the elected pod has no name to build an FQDN from", async () => {
+    const nameless = { metadata: {}, spec: {}, status: { phase: "Running", podIP: "10.0.0.1" } } as V1Pod;
+    vi.mocked(getMongoPods).mockResolvedValue([higher, nameless]);
+
+    await workloop();
+
+    expect(initReplSet).toHaveBeenCalledWith(db, `10.0.0.1:${PORT}`);
+  });
+
   it("does not initiate a set when a peer is already in one", async () => {
     vi.mocked(getMongoPods).mockResolvedValue([self, higher]);
     vi.mocked(isInReplSet).mockResolvedValue(true);
@@ -676,6 +780,67 @@ describe("workloop on a replica set that does not exist yet", () => {
     await workloop();
 
     expect(initReplSet).not.toHaveBeenCalled();
+  });
+
+  describe("when mongod does not accept the elected host as its own", () => {
+    // Error 93 from replSetInitiate is the same code workloop reads as an invalid set when
+    // replSetGetStatus answers with it, so this runs the real initReplSet through the work loop
+    const hostNotSelf = () => {
+      const err = new MongoServerError({
+        codeName: "InvalidReplicaSetConfig",
+        message: "No host described in new configuration for replica set rs0 maps to this node",
+      });
+      err.code = 93;
+      return err;
+    };
+
+    const command = vi.fn((cmd: Record<string, unknown>) => {
+      if ("getCmdLineOpts" in cmd) {
+        return Promise.resolve({ parsed: { replication: { replSet: "rs0" } } });
+      }
+      if ("replSetInitiate" in cmd) {
+        return Promise.reject(hostNotSelf());
+      }
+      return Promise.reject(new Error(`unexpected command ${JSON.stringify(cmd)}`));
+    });
+    const initDb = { admin: () => ({ command }) } as unknown as Db;
+
+    let consoleError: MockInstance<typeof console.error>;
+    let consoleWarn: MockInstance<typeof console.warn>;
+
+    beforeEach(async () => {
+      const actual = await vi.importActual<typeof import("../src/mongo.js")>("../src/mongo.js");
+      vi.mocked(initReplSet).mockImplementation(actual.initReplSet);
+      vi.mocked(getDb).mockResolvedValue(initDb);
+      vi.mocked(getMongoPods).mockResolvedValue([self, higher]);
+      vi.mocked(isInReplSet).mockClear();
+      vi.mocked(replSetGetConfig).mockClear();
+      vi.mocked(addNewReplSetMembers).mockClear();
+      command.mockClear();
+      // workloop logs whatever it catches as an error, so no error line means nothing was thrown
+      consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
+      consoleWarn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    });
+
+    afterEach(() => {
+      vi.mocked(initReplSet).mockReset();
+      consoleError.mockRestore();
+      consoleWarn.mockRestore();
+    });
+
+    it("probes the peers and initiates again on the next cycle, without treating the set as invalid", async () => {
+      // A peer probing this unconfigured mongod meanwhile sees no set, so every cycle has to probe
+      // and elect again rather than one cycle retrying on its own stale election
+      await workloop();
+      await workloop();
+
+      expect(isInReplSet).toHaveBeenCalledTimes(4);
+      expect(command.mock.calls.filter(([cmd]) => "replSetInitiate" in cmd)).toHaveLength(2);
+      expect(replSetGetConfig).not.toHaveBeenCalled();
+      expect(addNewReplSetMembers).not.toHaveBeenCalled();
+      expect(consoleError).not.toHaveBeenCalled();
+      expect(consoleWarn).toHaveBeenCalledWith(expect.stringContaining(fqdn("db-0")));
+    });
   });
 });
 

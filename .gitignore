@@ -131,3 +131,10 @@ dist
 
 # Test reports
 reports/
+
+# Claude Code
+.claude/worktrees/
+.claude/settings.local.json
+
+# CodeGraph index
+.codegraph/

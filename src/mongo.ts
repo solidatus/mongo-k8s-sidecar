@@ -118,33 +118,110 @@ const replSetReconfig = async (db: Db, rsConfig: ReplSetConfig, force: boolean =
   await db.admin().command({ replSetReconfig: rsConfig, force: force });
 };
 
+// The set name mongod was started with: --replSet on the command line, replication.replSetName in a
+// config file. --replSet can carry a seed list after the name (rs0/host-a:27017,host-b:27017), which
+// is not part of the name.
+//
+// Before the set exists, hello leaves out setName and replSetGetStatus fails with NotYetInitialized,
+// so the name has to come from getCmdLineOpts. That is the one command here that needs clusterMonitor
+// rather than clusterManager, so an Unauthorized answer names that role.
+const getReplSetName = async (db: Db): Promise<string> => {
+  let cmdLineOpts: { parsed?: { replication?: { replSet?: string; replSetName?: string } } };
+  try {
+    cmdLineOpts = await db.admin().command({ getCmdLineOpts: 1 });
+  } catch (err) {
+    if (err instanceof MongoServerError && err.code === 13) {
+      throw new Error(
+        `Cannot read the replica set name: the MONGODB_USERNAME user lacks the getCmdLineOpts privilege, which the clusterMonitor role grants: ${err.message}`,
+        { cause: err },
+      );
+    } else {
+      throw err;
+    }
+  }
+  const replication = cmdLineOpts.parsed?.replication;
+  const setName = (replication?.replSetName ?? replication?.replSet ?? "").split("/")[0]!.trim();
+  if (setName === "") {
+    throw new Error("mongod was started without a replica set name (--replSet or replication.replSetName)");
+  }
+
+  return setName;
+};
+
+// InvalidReplicaSetConfig. mongod answers with it while no member host in the config resolves to the
+// mongod itself, which can clear once the pod's DNS name resolves. It also covers configs that never
+// become valid, such as configsvr on a mongod started without --configsvr; those give one warning
+// per work cycle until someone fixes the setting.
+const isInvalidReplSetConfig = (err: unknown): err is MongoServerError =>
+  err instanceof MongoServerError && err.code === 93;
+
+const writablePrimaryPolls = 20;
+const writablePrimaryPollIntervalMs = 500;
+
+// Right after replSetInitiate, mongod reports itself PRIMARY while it is still finishing its step-up,
+// and it rejects a reconfig until it is a writable primary. The next work cycle sees this pod as
+// primary and reconfigs to add the other members, so without this wait that reconfig fails and the
+// work loop logs an error for a set that is fine.
+//
+// Not becoming writable in time, or hello itself failing, only warns: the set exists by now, so
+// throwing would only add an error line, and the next cycle carries on from whatever state mongod is in.
+const waitForWritablePrimary = async (db: Db, pollTimes: number, sleepInterval: number): Promise<void> => {
+  for (let poll = 1; poll <= pollTimes; poll++) {
+    let hello: { isWritablePrimary?: boolean };
+    try {
+      hello = await db.admin().command({ hello: 1 });
+    } catch (err) {
+      log.warn("Replica set created, but could not check whether this mongod is a writable primary yet", err);
+      return;
+    }
+    if (hello.isWritablePrimary === true) {
+      return;
+    } else if (poll < pollTimes) {
+      await sleep(sleepInterval);
+    } else {
+      log.warn(`Replica set created, but this mongod is not yet a writable primary after ${pollTimes} checks`);
+    }
+  }
+};
+
 const initReplSet = async (db: Db, host: string): Promise<void> => {
   log.info("initReplSet", host);
 
-  await db.admin().command({ replSetInitiate: {} });
-
-  const rsConfig = await replSetGetConfig(db);
+  // Initiate with the whole config rather than an empty one. Given no config, mongod creates the
+  // first member under its own host name, and only a follow-up reconfig moved it to `host`. A client
+  // that connected in between learned the mongod's own host name as the member's, which nothing
+  // outside the pod resolves, and stayed stuck on it until restarted.
+  const rsConfig = {
+    _id: await getReplSetName(db),
+    configsvr: config.mongo.isConfigSvr,
+    members: [{ _id: 0, host }],
+  };
   log.info("initial rsConfig", rsConfig);
 
-  rsConfig.configsvr = config.mongo.isConfigSvr;
-  rsConfig.members[0]!.host = host;
-
-  const retryTimes = 20;
-  const sleepInterval = 500;
-  for (let i = 0; i < retryTimes; i++) {
-    try {
-      await replSetReconfig(db, rsConfig);
-      break;
-    } catch (err) {
-      if (i === retryTimes - 1) {
-        // last attempt failed
-        throw err;
-      }
-
-      log.warn(`replSetReconfig failed, retrying in ${sleepInterval}ms`);
-      await sleep(sleepInterval);
+  // There is no falling back to another host, such as the pod IP, when mongod never accepts `host`:
+  // a set created under a name other than the one asked for is the state this init exists to avoid.
+  //
+  // Nor is there a retry in place. Until an initiate succeeds this mongod has no config, so a peer
+  // sidecar that probes it meanwhile sees "not in a set" and runs its own election over its own pod
+  // list. Retrying here on this cycle's election could then create a second set next to the peer's.
+  // So this cycle gives up, and the next one probes the peers and elects again before it initiates.
+  //
+  // That is a warning and a return rather than a throw: trying again next cycle is the plan here, not
+  // a failure for the work loop to log as an error.
+  try {
+    await db.admin().command({ replSetInitiate: rsConfig });
+  } catch (err) {
+    if (isInvalidReplSetConfig(err)) {
+      log.warn(
+        `replSetInitiate with member ${host} failed: ${err.message}. The next work cycle tries again; check that KUBE_MONGO_SERVICE_NAME names the headless service of the mongo pods and KUBE_CLUSTER_DOMAIN the cluster's DNS domain`,
+      );
+      return;
+    } else {
+      throw err;
     }
   }
+
+  await waitForWritablePrimary(db, writablePrimaryPolls, writablePrimaryPollIntervalMs);
 };
 
 const addNewReplSetMembers = async (db: Db, newAddrs: string[], deadAddrs: string[], force: boolean): Promise<void> => {

@@ -4,7 +4,11 @@
 
 1. PR `master` into `stable`. PR TC build needs approval to start.
 1. TC build on new `stable` commit will be auto-triggered. Will publish to dev, prod & external repos.
-1. The `stable` TC build will also auto-patch-bump, so ideally merge back `stable` into `master`.
+1. The `stable` TC build will also auto-patch-bump. Once it has passed and published to prod, merge `stable` into
+   `master` by hand.
+
+There is no automatic merge-back workflow here, unlike our other repos. It needs the `solpat` org token, and we keep
+that token out of this repo because it is a public fork.
 
 ---
 
@@ -32,7 +36,7 @@ Boolean variables are read as the literal string `true` unless stated otherwise.
 | MONGODB_LOOP_SLEEP_SECONDS | NO | 5 | This is how long to sleep between work cycles. |
 | MONGODB_UNHEALTHY_SECONDS | NO | 15 | This is how many seconds a replica set member that has been reachable at least once has to get healthy again before automatically being removed from the replica set. |
 | MONGODB_STARTUP_GRACE_SECONDS | NO | 300 | This is how many seconds a member that has never been reachable is given before being removed. A mongod loading a large dataset is not reachable yet but its pod is Running, so removing it early only gets it re-added on the next cycle. Values below MONGODB_UNHEALTHY_SECONDS are ignored. |
-| MONGODB_FORCE_RECONFIG_GRACE_SECONDS | NO | 30 | This is how many seconds the set is left to elect a primary of its own before a sidecar writes a forced reconfig, and how long it then waits before writing another. A forced reconfig skips MongoDB's config version check, so two sidecars writing one at the same time lose one of the two updates; the wait keeps that to states the set cannot get out of by itself. Should comfortably exceed the replica set's `electionTimeoutMillis` (10s by default). |
+| MONGODB_FORCE_RECONFIG_GRACE_SECONDS | NO | 30 | This is how many seconds the set is left to elect a primary of its own before a sidecar writes a forced reconfig, and how long it then waits before writing another. A forced reconfig skips MongoDB's config version check, so two sidecars writing one at the same time lose one of the two updates; the wait keeps that to states the set cannot get out of by itself. Should comfortably exceed the replica set's `electionTimeoutMillis` (10s by default). For a config whose members are all foreign members, the first wait is cut to one work cycle (MONGODB_LOOP_SLEEP_SECONDS), see below. |
 | MONGODB_PORT | NO | 27017 | Configures the mongo port, allows the usage of non-standard ports. |
 | MONGODB_CONFIG_SVR | NO | false | Configures the [configsvr](https://docs.mongodb.com/manual/reference/replica-configuration/#rsconf.configsvr) variable when initializing the replicaset. Accepts `y`, `yes`, `true` or `1`. |
 | KUBE_MONGO_SERVICE_NAME | NO | db | This should point to the MongoDB Kubernetes (headless) service that identifies all the pods. It is used for setting up the DNS configuration for the mongo pods, instead of the default pod IPs. Works only with the StatefulSets' stable network ID. |
@@ -40,7 +44,7 @@ Boolean variables are read as the literal string `true` unless stated otherwise.
 | KUBE_CLUSTER_SKIP_TLS_VERIFY | NO | false | If `true`, the k8s server's certificate will not be checked for validity. |
 | KUBE_NORMALIZE_MEMBER_HOSTS | NO | true | Existing replica set members whose host is not the pod's stable network ID are renamed to it, one member per work cycle. Set to `false`, `no`, `n` or `0` (case-insensitive) to leave existing member hosts untouched. Any other value - including an unrecognised one - leaves normalization on. |
 | LOG_DEBUG | NO | false | If `true`, logs additional detail, including the full replica set config on every reconfig. |
-| MONGODB_USERNAME | NO | | Configures the mongo username for authentication. Authentication is only used if both this and `MONGODB_PASSWORD` are set. |
+| MONGODB_USERNAME | NO | | Configures the mongo username for authentication. Authentication is only used if both this and `MONGODB_PASSWORD` are set. To create a new replica set the user needs the `clusterMonitor` role on top of `clusterManager` (or `clusterAdmin` or `root`), to read the replica set name from mongod's startup options. |
 | MONGODB_PASSWORD | NO | | Configures the mongo password for authentication. |
 | MONGODB_AUTHDB | NO | | Configures the mongo authentication database. |
 | MONGODB_TLS | NO | false | Enable TLS for MongoDB. |
@@ -89,7 +93,7 @@ Read more about the stable network IDs
 An example for a stable network pod ID looks like this:
 `$(statefulset name)-$(ordinal).$(service name).$(namespace).svc.cluster.local`.
 The `statefulset name` + the `ordinal` form the pod name, the `service name` is passed via `KUBE_MONGO_SERVICE_NAME`,
-the namespace is extracted from the pod metadata and the rest is static.
+the namespace is `KUBE_NAMESPACE` and the rest is static.
 
 A thing to consider when running a cluster with the mongo-k8s-sidecar is that it will prefer the stateful set stable
 network ID to the pod IP, for both new entries and existing ones. A member host has to identify one specific mongod and
@@ -98,6 +102,12 @@ renames existing members onto it - one member per work cycle, in its own reconfi
 `false`, `no`, `n` or `0` (case-insensitive, surrounding whitespace ignored) to leave existing member hosts as they are.
 Normalization is on by default, and only those spellings turn it off - any other value, including a typo such as `off` or
 `disabled`, leaves it on.
+
+When the sidecar creates the replica set, the first member gets its stable network ID in the very first config, so no
+client ever sees the mongod's own host name as a member. If mongod does not accept the stable network ID as its own
+host, the sidecar logs a warning with mongod's reason and tries again on the next cycle, rather than creating the set
+under another name. If that warning repeats, check that `KUBE_MONGO_SERVICE_NAME` names the headless service of the
+mongo pods and `KUBE_CLUSTER_DOMAIN` the cluster's DNS domain.
 
 The sidecar recognises a pod that is already a member under a name it would not have chosen itself, and will not add a
 second entry for it. That covers the pod IP, the namespace-scoped short name (`mongo-prod-0.mongodb:27017`), and - via
@@ -115,6 +125,19 @@ mongo-prod-0.mongodb.db-namespace.svc.cluster.local:27017 # Uses the stable netw
 With normalization enabled, all of the above converge on the stable network ID. Anything that points at more than one
 mongod - a bare headless service name, for example - is only recognised for the pod running the sidecar itself, so avoid
 it in a preconfigured replica set.
+
+A foreign member is a member whose host is a stable network ID in a namespace other than `KUBE_NAMESPACE`. Only that
+form names a namespace, so a pod IP, a short name or a DNS name outside the cluster is never a foreign member. The
+sidecar cannot see or manage the pod behind a foreign member. A site restored from another site's MongoDB data starts with the
+source site's replica set config, which names only the source site's pods, and mongod reports it as invalid
+(`InvalidReplicaSetConfig`) because it cannot find itself in it. On an invalid config the sidecar removes every foreign
+member in the same forced reconfig that adds the running pods. When every member is a foreign member, none of them is a
+pod the sidecar manages and waiting cannot produce a primary that adds this pod, so the sidecar waits only one work
+cycle (`MONGODB_LOOP_SLEEP_SECONDS`, default `5`, but never longer than `MONGODB_FORCE_RECONFIG_GRACE_SECONDS`). That
+cycle lets a pod that has just started show up as Running in the next pod list, so sidecars that start together see
+the same pods and pick the same one to write the config. A replica set that spans namespaces on purpose therefore loses
+its members in other namespaces whenever its config turns invalid on a pod the sidecar runs in. While the config is valid, a foreign
+member is removed like any other unhealthy member, after `MONGODB_UNHEALTHY_SECONDS` or `MONGODB_STARTUP_GRACE_SECONDS`.
 
 #### MongoDB Command
 The following is an example of how you would update the mongo command enabling ssl and using a certificate obtained from a secret and mounted at /data/ssl/mongodb.pem
@@ -210,14 +233,22 @@ harness mirrors the real deployment closely enough that this works:
   the lowest IP
 
 The scenarios walk one replica set through a lifecycle in order - bootstrap, host normalization,
-reaping a dead member, re-adding it - so they share state by design and must not be reordered or run
-in parallel.
+reaping a dead member, re-adding it, and last, restoring mongo-0 onto a config from another
+namespace - so they share state by design and must not be reordered or run in parallel.
 
 mongod refuses a remote `shutdown` when running without auth, so failure injection goes through a
 killswitch file on a volume shared with mongo-2, whose mongod runs under a wrapper that kills it and
 holds it down for 60s. Both grace periods (`MONGODB_UNHEALTHY_SECONDS`, `MONGODB_STARTUP_GRACE_SECONDS`)
 are pinned low in `vitest.integration.config.mts`: which one applies to a killed member depends on
 whether mongod still reports a `lastHeartbeatRecv` for it, which it does inconsistently.
+
+mongo-0 runs under a similar wrapper for the restored-site scenario. Touching a second file on the
+same volume makes it stop mongod, rewrite the stored replica set config on a standalone mongod so its
+only member is a pod in another namespace, and start mongod again on that config. The restarted
+mongod joins a set with another name, which stands in for the network between two real sites: mongo-1
+and mongo-2 still list mongo-0 in their config and must not hand it theirs by heartbeat. The scenario
+expects a primary well before the force grace runs out, so `MONGODB_LOOP_SLEEP_SECONDS`, the one work
+cycle the sidecar waits there, is pinned low as well.
 
 Not covered yet: authenticated connections (needs a keyfile, and the localhost exception makes
 bootstrapping one awkward while the sidecar is the thing doing `replSetInitiate`), TLS, and configsvr

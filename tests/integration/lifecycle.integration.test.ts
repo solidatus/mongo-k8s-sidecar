@@ -1,6 +1,7 @@
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 
 import {
+  cloneMongod,
   closePeerClients,
   configOf,
   killMongod,
@@ -89,6 +90,13 @@ afterAll(async () => {
 
 describe("replica set lifecycle", () => {
   it("initiates the set on the elected pod and adds every pod under its FQDN", async () => {
+    // The first config mongod ever holds already names the member by its FQDN. Version 1 means no
+    // reconfig renamed it afterwards, so no client could have seen mongod's own host name in between.
+    await workloop();
+    const initial = await configOf(0);
+    expect(initial.version).toBe(1);
+    expect(initial.members.map((m) => m.host)).toEqual([podFqdn(0)]);
+
     await driveUntil(async () => {
       const hosts = await memberHosts();
       return hosts.length === 3 && hosts.every((h) => h.endsWith(".db.test-ns.svc.cluster.local:27017"));
@@ -156,5 +164,25 @@ describe("replica set lifecycle", () => {
       const status = await statusOf(0);
       return status.members?.length === 3 && status.members.every((m) => m.health === 1);
     }, "the re-added member to become healthy");
+  });
+
+  // Last, because it takes db-0 out of the set for good. The clone site has the one pod; mongo-1 and
+  // mongo-2 stand for the source site and play no part.
+  it("drops the source site's member from a cloned config and elects a primary without the force grace", async () => {
+    vi.mocked(getMongoPods).mockResolvedValue([pod(0)]);
+    await cloneMongod();
+
+    // The force waits one work cycle (MONGODB_LOOP_SLEEP_SECONDS, 2s in vitest.integration.config.mts),
+    // which leaves this well inside MONGODB_FORCE_RECONFIG_GRACE_SECONDS (15s there): a fix that still
+    // waited out the force grace, or kept the source member, cannot get here in time
+    await driveUntil(
+      async () => (await statusOf(0)).members?.some((m) => m.self && m.stateStr === "PRIMARY") === true,
+      async () => `db-0 to become primary of the cloned set, members: ${await memberView()}`,
+      10_000,
+    );
+
+    // Only a real mongod can say whether it takes this forced reconfig from a node missing from its own
+    // config, which removes the source member and gives its _id to this pod
+    expect(await memberHosts()).toEqual([podFqdn(0)]);
   });
 });

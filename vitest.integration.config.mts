@@ -14,6 +14,10 @@ export default defineConfig({
       // than the sidecar - but every scenario that needs a forced reconfig waits it out, so keep it
       // just past mongod's 10s election timeout rather than at the 30s default.
       MONGODB_FORCE_RECONFIG_GRACE_SECONDS: "15",
+      // The tests drive the work loop themselves and never sleep for this; it is only the one work
+      // cycle a config of nothing but foreign members waits before its forced reconfig. Kept short so
+      // the restored-site scenario finishes well inside the force grace above with room to spare.
+      MONGODB_LOOP_SLEEP_SECONDS: "2",
       MONGODB_PORT: "27017",
       // Both grace periods have to be short, and both matter: whether a killed member is reaped
       // under unhealthySeconds or under the startup grace depends on whether mongod still reports a

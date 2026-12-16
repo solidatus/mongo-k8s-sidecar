@@ -9,6 +9,7 @@ export default defineConfig({
       KUBE_MONGO_SERVICE_NAME: "db",
       KUBE_NAMESPACE: "test-ns",
       MONGODB_FORCE_RECONFIG_GRACE_SECONDS: "30",
+      MONGODB_LOOP_SLEEP_SECONDS: "5",
       MONGODB_PORT: "27017",
       MONGODB_UNHEALTHY_SECONDS: "15",
     },
