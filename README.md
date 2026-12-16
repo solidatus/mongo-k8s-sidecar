@@ -4,7 +4,11 @@
 
 1. PR `master` into `stable`. PR TC build needs approval to start.
 1. TC build on new `stable` commit will be auto-triggered. Will publish to dev, prod & external repos.
-1. The `stable` TC build will also auto-patch-bump, so ideally merge back `stable` into `master`.
+1. The `stable` TC build will also auto-patch-bump. Once it has passed and published to prod, merge `stable` into
+   `master` by hand.
+
+There is no automatic merge-back workflow here, unlike our other repos. It needs the `solpat` org token, and we keep
+that token out of this repo because it is a public fork.
 
 ---
 

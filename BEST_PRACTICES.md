@@ -55,8 +55,8 @@ from a production cluster.
 - The TeamCity build on `stable` publishes the image to the dev, prod and external registries and creates the GitHub
   release (`github-release.sh`). It then commits a patch bump to `package.json` on `stable`, named "Node version
   bump".
-- `.github/workflows/auto_mergeback.yaml` merges `stable` into `master` after that commit and every night at 23:00
-  UTC. If the merge conflicts, it pushes `stable-conflicts` and opens a PR from it to `master`.
+- After that build passes, merge `stable` into `master` by hand. There is no merge-back workflow: it needs the `solpat`
+  org token, which we keep out of this public fork.
 
 ## Versioning
 

@@ -18,8 +18,8 @@ Standing instructions for `/solidatus-pr-review-max:pr-review` in `mongo-k8s-sid
 
 ## Branches
 
-- A release PR from `master` to `stable`, a merge from `stable` back to `master`, a merge-back PR from
-  `stable-conflicts` and a Dependabot PR have no ticket. Do not flag that.
+- A release PR from `master` to `stable`, a merge from `stable` back to `master` and a Dependabot PR have no ticket.
+  Do not flag that.
 - On a release PR or a merge from `stable`, do not flag the ticket keys in its commits. They come from changes already
   merged.
 
