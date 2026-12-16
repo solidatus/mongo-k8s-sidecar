@@ -578,8 +578,9 @@ describe("workloop on an invalid replica set config", () => {
     vi.useRealTimers();
   });
 
-  // Two loops with the force grace between them: error 93 is fixed by a forced reconfig, and the
-  // first sighting of it only starts that clock
+  // Loops across the force grace: error 93 is fixed by a forced reconfig, and the first sighting of
+  // it only starts that clock. The loop just before the grace runs out must not force either, so a
+  // config that only waits one work cycle (every member foreign) can't pass for one that waits the grace.
   const runLoop = async (pods: V1Pod[], config: ReplSetConfig) => {
     vi.mocked(getMongoPods).mockResolvedValue(pods);
     vi.mocked(replSetGetConfig).mockResolvedValue(config);
@@ -587,7 +588,11 @@ describe("workloop on an invalid replica set config", () => {
     await workloop();
     expect(addNewReplSetMembers).not.toHaveBeenCalled();
 
-    vi.advanceTimersByTime(FORCE_GRACE_MS + 1000);
+    vi.advanceTimersByTime(FORCE_GRACE_MS - 1000);
+    await workloop();
+    expect(addNewReplSetMembers).not.toHaveBeenCalled();
+
+    vi.advanceTimersByTime(2000);
     await workloop();
 
     expect(consoleError).not.toHaveBeenCalled();
