@@ -3,6 +3,17 @@
 Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Versioning: [SemVer](https://semver.org/spec/v2.0.0.html).
 Releases before 0.18.0: see git history.
 
+## [0.19.0]
+
+### Changed
+
+- With authentication on, the `MONGODB_USERNAME` user now needs the `clusterMonitor` role (or `clusterAdmin` or `root`) to create a new replica set, as the sidecar reads the replica set name from mongod's startup options. `clusterManager` alone is no longer enough for that step: the sidecar logs an error naming the missing role and does not create the set. Grant `clusterMonitor` before a fresh install. Existing replica sets are not affected.
+
+### Fixed
+
+- On a fresh install, the replica set was first created with the mongod's own host name as its only member and renamed to the stable network name a moment later. An app that connected in between could keep the old name and fail to reach the database until it was restarted. The set is now created under the stable network name from the start.
+  - If mongod does not accept the stable network name as its own host, the sidecar now logs a warning with mongod's reason and tries again on the next cycle, instead of creating the set under the mongod's own host name. Check that `KUBE_MONGO_SERVICE_NAME` (default `db`) names the headless service of the mongo pods and `KUBE_CLUSTER_DOMAIN` (default `cluster.local`) the cluster's DNS domain.
+
 ## [0.18.1]
 
 ### Changed

@@ -661,6 +661,15 @@ describe("workloop on a replica set that does not exist yet", () => {
     expect(initReplSet).toHaveBeenCalledWith(db, fqdn("db-0"));
   });
 
+  it("seeds the set with the pod IP when the elected pod has no name to build an FQDN from", async () => {
+    const nameless = { metadata: {}, spec: {}, status: { phase: "Running", podIP: "10.0.0.1" } } as V1Pod;
+    vi.mocked(getMongoPods).mockResolvedValue([higher, nameless]);
+
+    await workloop();
+
+    expect(initReplSet).toHaveBeenCalledWith(db, `10.0.0.1:${PORT}`);
+  });
+
   it("does not initiate a set when a peer is already in one", async () => {
     vi.mocked(getMongoPods).mockResolvedValue([self, higher]);
     vi.mocked(isInReplSet).mockResolvedValue(true);
@@ -676,6 +685,67 @@ describe("workloop on a replica set that does not exist yet", () => {
     await workloop();
 
     expect(initReplSet).not.toHaveBeenCalled();
+  });
+
+  describe("when mongod does not accept the elected host as its own", () => {
+    // Error 93 from replSetInitiate is the same code workloop reads as an invalid set when
+    // replSetGetStatus answers with it, so this runs the real initReplSet through the work loop
+    const hostNotSelf = () => {
+      const err = new MongoServerError({
+        codeName: "InvalidReplicaSetConfig",
+        message: "No host described in new configuration for replica set rs0 maps to this node",
+      });
+      err.code = 93;
+      return err;
+    };
+
+    const command = vi.fn((cmd: Record<string, unknown>) => {
+      if ("getCmdLineOpts" in cmd) {
+        return Promise.resolve({ parsed: { replication: { replSet: "rs0" } } });
+      }
+      if ("replSetInitiate" in cmd) {
+        return Promise.reject(hostNotSelf());
+      }
+      return Promise.reject(new Error(`unexpected command ${JSON.stringify(cmd)}`));
+    });
+    const initDb = { admin: () => ({ command }) } as unknown as Db;
+
+    let consoleError: MockInstance<typeof console.error>;
+    let consoleWarn: MockInstance<typeof console.warn>;
+
+    beforeEach(async () => {
+      const actual = await vi.importActual<typeof import("../src/mongo.js")>("../src/mongo.js");
+      vi.mocked(initReplSet).mockImplementation(actual.initReplSet);
+      vi.mocked(getDb).mockResolvedValue(initDb);
+      vi.mocked(getMongoPods).mockResolvedValue([self, higher]);
+      vi.mocked(isInReplSet).mockClear();
+      vi.mocked(replSetGetConfig).mockClear();
+      vi.mocked(addNewReplSetMembers).mockClear();
+      command.mockClear();
+      // workloop logs whatever it catches as an error, so no error line means nothing was thrown
+      consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
+      consoleWarn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    });
+
+    afterEach(() => {
+      vi.mocked(initReplSet).mockReset();
+      consoleError.mockRestore();
+      consoleWarn.mockRestore();
+    });
+
+    it("probes the peers and initiates again on the next cycle, without treating the set as invalid", async () => {
+      // A peer probing this unconfigured mongod meanwhile sees no set, so every cycle has to probe
+      // and elect again rather than one cycle retrying on its own stale election
+      await workloop();
+      await workloop();
+
+      expect(isInReplSet).toHaveBeenCalledTimes(4);
+      expect(command.mock.calls.filter(([cmd]) => "replSetInitiate" in cmd)).toHaveLength(2);
+      expect(replSetGetConfig).not.toHaveBeenCalled();
+      expect(addNewReplSetMembers).not.toHaveBeenCalled();
+      expect(consoleError).not.toHaveBeenCalled();
+      expect(consoleWarn).toHaveBeenCalledWith(expect.stringContaining(fqdn("db-0")));
+    });
   });
 });
 

@@ -40,7 +40,7 @@ Boolean variables are read as the literal string `true` unless stated otherwise.
 | KUBE_CLUSTER_SKIP_TLS_VERIFY | NO | false | If `true`, the k8s server's certificate will not be checked for validity. |
 | KUBE_NORMALIZE_MEMBER_HOSTS | NO | true | Existing replica set members whose host is not the pod's stable network ID are renamed to it, one member per work cycle. Set to `false`, `no`, `n` or `0` (case-insensitive) to leave existing member hosts untouched. Any other value - including an unrecognised one - leaves normalization on. |
 | LOG_DEBUG | NO | false | If `true`, logs additional detail, including the full replica set config on every reconfig. |
-| MONGODB_USERNAME | NO | | Configures the mongo username for authentication. Authentication is only used if both this and `MONGODB_PASSWORD` are set. |
+| MONGODB_USERNAME | NO | | Configures the mongo username for authentication. Authentication is only used if both this and `MONGODB_PASSWORD` are set. To create a new replica set the user needs the `clusterMonitor` role on top of `clusterManager` (or `clusterAdmin` or `root`), to read the replica set name from mongod's startup options. |
 | MONGODB_PASSWORD | NO | | Configures the mongo password for authentication. |
 | MONGODB_AUTHDB | NO | | Configures the mongo authentication database. |
 | MONGODB_TLS | NO | false | Enable TLS for MongoDB. |
@@ -98,6 +98,12 @@ renames existing members onto it - one member per work cycle, in its own reconfi
 `false`, `no`, `n` or `0` (case-insensitive, surrounding whitespace ignored) to leave existing member hosts as they are.
 Normalization is on by default, and only those spellings turn it off - any other value, including a typo such as `off` or
 `disabled`, leaves it on.
+
+When the sidecar creates the replica set, the first member gets its stable network ID in the very first config, so no
+client ever sees the mongod's own host name as a member. If mongod does not accept the stable network ID as its own
+host, the sidecar logs a warning with mongod's reason and tries again on the next cycle, rather than creating the set
+under another name. If that warning repeats, check that `KUBE_MONGO_SERVICE_NAME` names the headless service of the
+mongo pods and `KUBE_CLUSTER_DOMAIN` the cluster's DNS domain.
 
 The sidecar recognises a pod that is already a member under a name it would not have chosen itself, and will not add a
 second entry for it. That covers the pod IP, the namespace-scoped short name (`mongo-prod-0.mongodb:27017`), and - via

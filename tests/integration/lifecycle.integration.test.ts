@@ -89,6 +89,13 @@ afterAll(async () => {
 
 describe("replica set lifecycle", () => {
   it("initiates the set on the elected pod and adds every pod under its FQDN", async () => {
+    // The first config mongod ever holds already names the member by its FQDN. Version 1 means no
+    // reconfig renamed it afterwards, so no client could have seen mongod's own host name in between.
+    await workloop();
+    const initial = await configOf(0);
+    expect(initial.version).toBe(1);
+    expect(initial.members.map((m) => m.host)).toEqual([podFqdn(0)]);
+
     await driveUntil(async () => {
       const hosts = await memberHosts();
       return hosts.length === 3 && hosts.every((h) => h.endsWith(".db.test-ns.svc.cluster.local:27017"));
