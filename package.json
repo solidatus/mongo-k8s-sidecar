@@ -25,7 +25,7 @@
   },
   "dependencies": {
     "@kubernetes/client-node": "^2.0.2",
-    "mongodb": "^7.9.1"
+    "mongodb": "^8.0.0"
   },
   "devDependencies": {
     "@eslint/js": "^10.0.1",
